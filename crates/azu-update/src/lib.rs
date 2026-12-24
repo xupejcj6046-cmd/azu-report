@@ -42,6 +42,9 @@ use manifest::{Expect, Manifest, Problem};
 use swap::{Found, Journal, Layout, State};
 
 const HELPER_ARG: &str = "--azu-update-helper";
+/// The previous version, put back at start, waits for this process to end before it
+/// opens: a program that allows one copy would otherwise hand itself to the ending one.
+const RESTART_ARG: &str = "--azu-update-restart";
 /// How long the helper waits for the program to close.
 const CLOSE_WAIT_MS: u32 = 120_000;
 /// How long the new version has to say it started.
@@ -344,7 +347,9 @@ pub enum Notice {
 
 /// Call first thing in `main` (after `run_helper_if_asked`). Finishes or undoes an
 /// interrupted update. If the running program itself had to be put back, it starts
-/// the previous version and quits this process.
+/// the previous version (which waits for this process to end) and quits this
+/// process: call it before error reports are set up, so that quitting here is not
+/// taken for a crash.
 pub fn startup(cfg: &Config) -> Notice {
     match swap::on_start(&cfg.layout(), &cfg.version, Some(&cfg.exe), sys::same_process_alive) {
         Found::Nothing => Notice::None,
@@ -352,7 +357,8 @@ pub fn startup(cfg: &Config) -> Notice {
         Found::Busy => Notice::Busy,
         Found::RolledBack { to, reason } => Notice::RolledBack { version: to, reason },
         Found::Restart { to, reason } => {
-            if sys::spawn_detached(&cfg.exe, &[], &cfg.base).is_ok() {
+            let pid = std::process::id().to_string();
+            if sys::spawn_detached(&cfg.exe, &[RESTART_ARG, &pid], &cfg.base).is_ok() {
                 std::process::exit(0);
             }
             // Could not start the old version again: carry on in this process.
@@ -384,6 +390,19 @@ pub fn open_page(url: &str) -> bool {
 /// Returns true when this process was the helper (then quit at once).
 pub fn run_helper_if_asked() -> bool {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(RESTART_ARG) {
+        // Wait until the copy that put this version back has ended, then open it
+        // again without the extra arguments.
+        if let (3, Ok(pid)) = (args.len(), args.get(2).map_or(Err(()), |p| p.parse::<u32>().map_err(drop))) {
+            if sys::wait_for_exit(pid, CLOSE_WAIT_MS) {
+                if let Ok(exe) = std::env::current_exe() {
+                    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+                    let _ = sys::spawn_detached(&exe, &[], &dir);
+                }
+            }
+        }
+        return true;
+    }
     if args.get(1).map(String::as_str) != Some(HELPER_ARG) || args.len() != 5 {
         return false;
     }
