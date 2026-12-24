@@ -1,6 +1,6 @@
 {
   // 阿梓系列錯誤回報。部署前要先決定放哪個帳號（規格書第八節：工具箱的舊帳號），
-  // 建 D1 後把 database_id 換成真的。這次只在本機跑。
+  // 正式 D1（2026-12-24 部署到工具箱帳號，網址 https://azu-report.subtitle-site.workers.dev/v1/report）
   "name": "azu-report",
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
@@ -10,7 +10,7 @@
   "observability": { "enabled": false },
   "logpush": false,
   "d1_databases": [
-    { "binding": "DB", "database_name": "azu-report", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+    { "binding": "DB", "database_name": "azu-report", "database_id": "888b4168-189e-40c2-a45b-69e43a41092d", "migrations_dir": "migrations" }
   ],
   // 每個連線位置每分鐘 10 份（Cloudflare 頻率限制，只當第一道防線）。
   "ratelimits": [
