@@ -33,9 +33,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// Filled in when the Worker is deployed (workers.dev address of the
-/// 工具箱 account). Until then reports stay in the local queue.
-pub const ENDPOINT: &str = "https://azu-report.invalid/v1/report";
+/// The Worker on the 工具箱 account's workers.dev address (deployed 12/24).
+pub const ENDPOINT: &str = "https://azu-report.subtitle-site.workers.dev/v1/report";
+/// Where reports go when the test override is set but is not this computer:
+/// nowhere (they stay queued), so a mistyped test setup never reaches the
+/// real server.
+pub const NOWHERE: &str = "https://azu-report.invalid/v1/report";
 
 /// Test override; only honoured when it points at this computer.
 pub const ENDPOINT_ENV: &str = "AZU_REPORT_ENDPOINT";
@@ -134,10 +137,7 @@ pub fn init(cfg: Config) -> &'static Reporter {
     let paths = store::Paths { base, log_dir };
     paths.ensure();
     let marker = marker::create(&paths.run(), &cfg.version);
-    let endpoint = match std::env::var(ENDPOINT_ENV) {
-        Ok(e) if upload::is_loopback(&e) => e,
-        _ => ENDPOINT.to_string(),
-    };
+    let endpoint = endpoint_for(std::env::var(ENDPOINT_ENV).ok());
     let rep = Reporter { cfg, paths, marker, endpoint, enabled };
     let rep = GLOBAL.get_or_init(|| rep);
     hook::install(hook::HookCtx {
@@ -156,6 +156,16 @@ pub fn init(cfg: Config) -> &'static Reporter {
     rep
 }
 
+/// The server to use: the real one, or with the test override set, this
+/// computer only.
+pub fn endpoint_for(override_value: Option<String>) -> String {
+    match override_value {
+        None => ENDPOINT.to_string(),
+        Some(e) if upload::is_loopback(&e) => e,
+        Some(_) => NOWHERE.to_string(),
+    }
+}
+
 /// For the mpv helper (`azu-report.exe`): a reporter that watches another
 /// process (`target_pid`, started at `target_created`) instead of itself.
 /// No panic hook for the target; the marker is the target's.
@@ -167,10 +177,7 @@ pub fn helper(cfg: Config, target_pid: u32, target_created: u64) -> Reporter {
     let paths = store::Paths { base, log_dir };
     paths.ensure();
     let marker = marker::Marker::for_run(&paths.run(), target_pid, target_created);
-    let endpoint = match std::env::var(ENDPOINT_ENV) {
-        Ok(e) if upload::is_loopback(&e) => e,
-        _ => ENDPOINT.to_string(),
-    };
+    let endpoint = endpoint_for(std::env::var(ENDPOINT_ENV).ok());
     Reporter { cfg, paths, marker, endpoint, enabled }
 }
 
@@ -472,6 +479,20 @@ pub fn issue_url(repo: &str, app: &str, version: &str, last: Option<&Report>) ->
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn endpoint_is_the_deployed_worker_and_tests_never_reach_it_by_mistake() {
+        let u = upload::parse_url(ENDPOINT).unwrap();
+        assert!(u.https);
+        assert_eq!(u.host, "azu-report.subtitle-site.workers.dev");
+        assert_eq!(u.port, 443);
+        assert_eq!(u.path, "/v1/report");
+        assert_eq!(endpoint_for(None), ENDPOINT);
+        assert_eq!(endpoint_for(Some("http://127.0.0.1:8787/v1/report".into())), "http://127.0.0.1:8787/v1/report");
+        // A test override that is not this computer goes nowhere, not to the real server.
+        assert_eq!(endpoint_for(Some("https://example.com/v1/report".into())), NOWHERE);
+        assert_eq!(endpoint_for(Some(String::new())), NOWHERE);
+    }
 
     fn reporter(base: &Path) -> Reporter {
         let mut cfg = Config::new("AzuMeowClean", "阿梓喵清", "12.0.2-azu.1", "xupejcj6046-cmd/AzuMeowClean");

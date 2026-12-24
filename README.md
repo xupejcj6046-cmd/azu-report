@@ -85,7 +85,7 @@ cd worker; npm install; npx vitest run
 
 Rust 程式的本機實測：`scripts\app-e2e.ps1`（暫時的 LOCALAPPDATA，只連本機伺服器，前後查伺服器實收份數）；只能開一份的程式加 `-SingleInstance`，按關閉只縮到系統匣的加 `-TrayApp`（改用登出的方式關）。
 
-本機實測：`npx wrangler d1 migrations apply azu-report --local`、`npx wrangler dev --local`，再讓程式帶 `AZU_REPORT_ENDPOINT=http://127.0.0.1:8787/v1/report` 開啟（這個環境變數只接受本機位址）。故意出錯的隱藏開關是 `AZU_REPORT_SELFTEST`（`panic-main`、`panic-thread`、`error`、`abort`）。
+本機實測：`npx wrangler d1 migrations apply azu-report --local`、`npx wrangler dev --local`，再讓程式帶 `AZU_REPORT_ENDPOINT=http://127.0.0.1:8787/v1/report` 開啟（這個環境變數只接受本機位址；設了別的位址，報告只會排在本機，不會送到正式伺服器）。故意出錯的隱藏開關是 `AZU_REPORT_SELFTEST`（`panic-main`、`panic-thread`、`error`、`abort`）。
 
 ## 部署伺服器
 
@@ -103,6 +103,5 @@ powershell -File scripts\deploy.ps1
 
 - 非正常結束只知道「發生過」和最後一個錯誤位置，拿不到當下的呼叫堆疊。
 - 阿梓喵影：mpv 在 Lua 載入前就出的錯抓不到；開機前留下的記號分不出是關機還是斷電，不算。
-- 伺服器網址部署後才會填進 `ENDPOINT`，在那之前報告只會排在本機。
 - 伺服器不驗證報告是不是真的從阿梓系列程式送出（桌面程式放不了不外洩的密鑰）。有人刻意灌假報告，可以吃掉當下已放出的額度、讓統計失真；按小時放出額度和頻率限制只能減輕，不能完全擋住。
 - 硬體欄位（Windows 版本、CPU、顯示卡、記憶體級距）合起來，在使用者很少時可能看得出是同一台電腦的多份報告；資料表只有能讀 D1 的人看得到。
