@@ -219,6 +219,14 @@ pub fn back_up(l: &Layout, j: &mut Journal) -> std::io::Result<()> {
     write_journal(l, j)
 }
 
+/// The helper could not be started after `back_up`: nothing next to the program
+/// changed, so the update goes back to "downloaded" (a new download may replace it).
+pub fn undo_back_up(l: &Layout, j: &mut Journal) -> std::io::Result<()> {
+    j.state = State::Staged;
+    j.existed.clear();
+    write_journal(l, j)
+}
+
 /// Puts the staged files in place. Stops at the first file that cannot be moved
 /// (locked, read-only) and returns its name; the caller then rolls back.
 pub fn swap_in(l: &Layout, j: &mut Journal) -> Result<(), String> {
@@ -434,6 +442,20 @@ mod tests {
     }
 
     const NOBODY: fn(u32, u64) -> bool = |_, _| false;
+
+    #[test]
+    fn a_helper_that_did_not_start_leaves_the_update_downloaded() {
+        let (_d, l, mut j) = setup(&[("app.exe", Some("old"), "new")]);
+        back_up(&l, &mut j).unwrap();
+        assert_eq!(load_journal(&l).unwrap().unwrap().state, State::BackedUp);
+        undo_back_up(&l, &mut j).unwrap();
+        let j = load_journal(&l).unwrap().unwrap();
+        assert_eq!(j.state, State::Staged);
+        assert!(j.existed.is_empty());
+        assert_eq!(read(&l, "app.exe").as_deref(), Some("old"));
+        // a new start finds nothing to finish or undo
+        assert_eq!(on_start(&l, "1.0", None, NOBODY), Found::Nothing);
+    }
 
     #[test]
     fn a_full_update_then_confirm_then_clean() {

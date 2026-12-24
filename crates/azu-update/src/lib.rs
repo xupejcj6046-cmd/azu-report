@@ -323,7 +323,15 @@ impl Ready {
                 let pid = std::process::id().to_string();
                 let base = l.base.to_string_lossy().into_owned();
                 let name = self.cfg.exe_name();
-                let child = sys::spawn_detached(&helper, &[HELPER_ARG, &pid, &base, &name], &l.work).map_err(io)?;
+                let child = match sys::spawn_detached(&helper, &[HELPER_ARG, &pid, &base, &name], &l.work) {
+                    Ok(child) => child,
+                    Err(e) => {
+                        // Nothing next to the program changed: back to "downloaded", so
+                        // that downloading again works without restarting the program.
+                        let _ = swap::undo_back_up(l, &mut self.journal);
+                        return Err(io(e));
+                    }
+                };
                 self.journal.helper_pid = child.id();
                 self.journal.helper_started = sys::process_start_time(child.id()).unwrap_or(0);
                 swap::write_journal(l, &self.journal).map_err(io)?;
