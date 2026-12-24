@@ -7,7 +7,8 @@ param([string]$AccountId = '')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 if ($AccountId) { $env:CLOUDFLARE_ACCOUNT_ID = $AccountId }
-function Wrangler { & npx --no-install wrangler @args; if ($LASTEXITCODE) { throw "wrangler $($args -join ' ') 失敗（$LASTEXITCODE）" } }
+# 不經過 npx：PowerShell 版的 npx.ps1 會把參數吃掉，wrangler 只會印說明（2026-12-24 實際部署時遇到）
+function Wrangler { & (Join-Path $PWD 'node_modules\.bin\wrangler.cmd') @args; if ($LASTEXITCODE) { throw "wrangler $($args -join ' ') 失敗（$LASTEXITCODE）" } }
 
 "== 1. 目前登入的帳號"
 Wrangler whoami
@@ -15,7 +16,7 @@ $ok = Read-Host '要部署到上面這個帳號嗎？輸入 y 繼續'
 if ($ok -ne 'y') { '沒有部署。'; exit 1 }
 
 "== 2. 跑測試"
-& npx --no-install vitest run
+& (Join-Path $PWD 'node_modules\.bin\vitest.cmd') run
 if ($LASTEXITCODE) { throw '測試沒過，不部署。' }
 
 "== 3. D1 資料庫 azu-report"
