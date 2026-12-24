@@ -22,7 +22,7 @@
 //! - 每個檔案驗大小和 SHA-256；檔名不能跑出程式資料夾。
 //! - 換檔前先備份；新版回報「開好了」才刪備份；新版開不起來、換到一半斷電、
 //!   檔案被鎖住，都會換回舊版。
-//! - 資料夾不能寫（唯讀隨身碟、沒權限）就回 `NeedsManual`，由程式開下載頁；
+//! - 資料夾不能寫（唯讀隨身碟、沒權限）或程式改過檔名，就回 `NeedsManual`，由程式開下載頁；
 //!   絕不要求系統管理員權限。
 
 pub mod http;
@@ -216,7 +216,10 @@ pub fn download(cfg: &Config, update: &Update, cancel: &AtomicBool, progress: &m
             return Err(Error::Busy);
         }
     }
-    if cfg.kind == Kind::Portable && !can_write_here(&l, m) {
+    // The program was renamed (or the list does not carry it): the new version would
+    // land next to it under another name, so let the user download it instead.
+    let exe_listed = m.files.iter().any(|f| f.name.eq_ignore_ascii_case(&cfg.exe_name()));
+    if cfg.kind == Kind::Portable && (!exe_listed || !can_write_here(&l, m)) {
         return Err(Error::NeedsManual { page: update.page.clone() });
     }
     fs::create_dir_all(&l.work).map_err(|_| Error::NeedsManual { page: update.page.clone() })?;

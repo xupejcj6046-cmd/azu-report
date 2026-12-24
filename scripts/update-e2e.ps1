@@ -1,6 +1,7 @@
 ﻿# azu-update 端對端測試：本機假伺服器（只綁 127.0.0.1）＋測試用金鑰＋示範程式。
 # 不碰正式金鑰、不連 GitHub。用法：.\scripts\update-e2e.ps1 [-Root 測試資料夾]
 param([string]$Root = (Join-Path ([IO.Path]::GetTempPath()) ('azu-update-e2e\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))), [int]$Port = 8799)
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $fails = 0
@@ -129,7 +130,15 @@ try {
   Check ((Log-Text) -match 'download error NeedsManual \{ page: "http://127\.0\.0\.1:\d+/test/demo/releases/tag/v1\.3\.0" \}') '回報要手動下載，附下載頁'
   Check ((Get-FileHash (Join-Path $app 'AzuDemo.exe')).Hash -eq $hash['1.1.0']) '程式沒動'
 
-  "== 9. 換到一半斷電（模擬：日誌停在 swapping、只換了程式）→ 下次開啟自動換回"
+  "== 9. 程式改過檔名（清單裡沒有這個名字）→ 改成開下載頁"
+  Copy-Item (Join-Path $app 'AzuDemo.exe') (Join-Path $app 'MyDemo.exe')
+  Reset-Log
+  Start-Process -FilePath (Join-Path $app 'MyDemo.exe') -ArgumentList '--update' -WorkingDirectory $app -Wait -WindowStyle Hidden
+  Check ((Log-Text) -match 'download error NeedsManual') '回報要手動下載'
+  Check (-not (Test-Path (Join-Path $app '.azu-update\staged'))) '什麼都沒下載'
+  Remove-Item (Join-Path $app 'MyDemo.exe')
+
+  "== 10. 換到一半斷電（模擬：日誌停在 swapping、只換了程式）→ 下次開啟自動換回"
   Publish '1.3.0' 'data 1.3'
   Reset-Log; Run-Update 60 'exit 1\.3\.0'
   Check ((Get-FileHash (Join-Path $app 'AzuDemo.exe')).Hash -eq $hash['1.3.0']) '先正常更新到 1.3.0'
