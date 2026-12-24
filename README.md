@@ -87,6 +87,18 @@ Rust 程式的本機實測：`scripts\app-e2e.ps1`（暫時的 LOCALAPPDATA，�
 
 本機實測：`npx wrangler d1 migrations apply azu-report --local`、`npx wrangler dev --local`，再讓程式帶 `AZU_REPORT_ENDPOINT=http://127.0.0.1:8787/v1/report` 開啟（這個環境變數只接受本機位址）。故意出錯的隱藏開關是 `AZU_REPORT_SELFTEST`（`panic-main`、`panic-thread`、`error`、`abort`）。
 
+## 部署伺服器
+
+先用要放伺服器的 Cloudflare 帳號執行 `npx wrangler login`，再到 `worker` 資料夾執行：
+
+```powershell
+powershell -File scripts\deploy.ps1
+```
+
+腳本會先印出登入的帳號，等你輸入 `y` 才繼續。接著跑測試，建 D1 資料庫 `azu-report`，把 `database_id` 寫進 `wrangler.jsonc`，套用資料表，再部署。最後用一份壞資料試打一次，這份不會寫進資料庫。全部做完會印出 `https://azu-report.<帳號子網域>.workers.dev/v1/report`。同一個帳號重跑也可以，不會重建資料庫。
+
+看統計：`node scripts/summary.mjs --remote 30`。
+
 ## 已知限制
 
 - 非正常結束只知道「發生過」和最後一個錯誤位置，拿不到當下的呼叫堆疊。

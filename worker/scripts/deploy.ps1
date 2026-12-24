@@ -1,4 +1,4 @@
-# 部署錯誤回報伺服器（Cloudflare Worker＋D1）。先用要放伺服器的帳號 `npx wrangler login`，
+﻿# 部署錯誤回報伺服器（Cloudflare Worker＋D1）。先用要放伺服器的帳號 `npx wrangler login`，
 # 再在 worker 資料夾執行：  powershell -File scripts\deploy.ps1
 # 帳號裡有好幾個 Cloudflare 帳戶時加 -AccountId <帳戶 ID>。
 # 會做：確認登入的帳號 → 跑測試 → 沒有 D1 就建 azu-report → 把 database_id 寫進 wrangler.jsonc
