@@ -24,6 +24,8 @@ export function resetQuotaCache() {
 /// 不然換個位址就能繞過。IP 只交給 Cloudflare 的計數器，不寫進資料庫。
 export function rateKey(ip) {
   if (!ip || !ip.includes(":")) return ip || "unknown";
+  // ::ffff:203.0.113.9 這種「IPv4 包在 IPv6 裡」的寫法照 IPv4 算，不然大家共用一個鍵
+  if (ip.includes(".")) return ip.slice(ip.lastIndexOf(":") + 1);
   const [head, tail = ""] = ip.toLowerCase().split("::");
   const h = head ? head.split(":") : [];
   const t = ip.includes("::") ? (tail ? tail.split(":") : []) : [];

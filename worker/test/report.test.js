@@ -197,6 +197,8 @@ describe("abuse", () => {
     expect(rateKey("2001:db8::1")).toBe(rateKey("2001:db8:0:0:9::9"));
     expect(rateKey("::1")).toBe("0:0:0:0::/64");
     expect(rateKey("203.0.113.9")).toBe("203.0.113.9");
+    expect(rateKey("::ffff:203.0.113.9")).toBe("203.0.113.9");
+    expect(rateKey("::ffff:203.0.113.10")).not.toBe(rateKey("::ffff:203.0.113.9"));
     expect(rateKey(null)).toBe("unknown");
   });
 
