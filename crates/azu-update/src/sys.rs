@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Child, Command};
 
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE, WAIT_OBJECT_0};
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -17,7 +17,8 @@ pub fn process_alive(pid: u32) -> bool {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return false;
+            // There but not ours to look at: it is running.
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut code = 0u32;
         let ok = GetExitCodeProcess(h, &mut code) != 0;
@@ -47,7 +48,8 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
 /// The process `pid` is running and is the one that started at `started`
 /// (0 = start time unknown: only check that it runs).
 pub fn same_process_alive(pid: u32, started: u64) -> bool {
-    process_alive(pid) && (started == 0 || process_start_time(pid) == Some(started))
+    // A start time that cannot be read (not ours to look at) counts as the same one.
+    process_alive(pid) && (started == 0 || process_start_time(pid).map_or(true, |t| t == started))
 }
 
 /// Waits until the process has ended; false on timeout.

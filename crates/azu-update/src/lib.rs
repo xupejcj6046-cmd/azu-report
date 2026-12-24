@@ -184,7 +184,26 @@ fn io(e: std::io::Error) -> Error {
     Error::Io(e.kind().to_string())
 }
 
+/// A folder between the program folder and `name` that is a link (symlink or
+/// junction) to somewhere else: files would land outside the program folder.
+fn leaves_through_a_link(base: &Path, name: &str) -> bool {
+    let mut p = base.to_path_buf();
+    for part in name.split('/') {
+        p.push(part);
+        match fs::symlink_metadata(&p) {
+            Ok(md) if md.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 fn can_write_here(l: &Layout, m: &Manifest) -> bool {
+    let work = l.work.strip_prefix(&l.base).ok().and_then(|w| w.to_str()).unwrap_or(manifest::WORK_DIR);
+    if leaves_through_a_link(&l.base, work) || m.files.iter().any(|f| leaves_through_a_link(&l.base, &f.name)) {
+        return false;
+    }
     if fs::create_dir_all(&l.work).is_err() {
         return false;
     }
@@ -434,5 +453,29 @@ fn helper(pid: u32, base: &Path, exe_name: &str) {
     let Some(mut j) = swap::read_journal(&l) else { return };
     if swap::roll_back(&l, &mut j, None, "start").is_ok() {
         let _ = sys::spawn_detached(&exe, &[], base);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod link_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn a_junction_inside_the_program_folder_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, elsewhere) = (dir.path().join("app"), dir.path().join("elsewhere"));
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(base.join("data"))
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert!(leaves_through_a_link(&base, "data/config.json"));
+        assert!(!leaves_through_a_link(&base, "other/config.json"));
+        assert!(!leaves_through_a_link(&base, "app.exe"));
     }
 }

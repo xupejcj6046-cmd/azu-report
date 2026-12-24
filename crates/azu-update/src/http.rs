@@ -146,7 +146,9 @@ fn get(url: &str, max: u64, cancel: &AtomicBool, sink: &mut dyn FnMut(&[u8]) -> 
         WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE, (&mut off as *mut u32).cast(), 4);
         // Redirects: never https → http (also the default, set it anyway).
         let mut policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-        WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&mut policy as *mut u32).cast(), 4);
+        if WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&mut policy as *mut u32).cast(), 4) == 0 {
+            return Err(Fail::Network);
+        }
         if WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0
             || WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0
         {
