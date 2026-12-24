@@ -137,6 +137,11 @@ impl Schema {
         if loc.len() > 160 {
             return false;
         }
+        // 5+ digits in a row (phone or account numbers) are never module names.
+        // The line number after the last ':' is allowed. Same rule as worker/src/validate.js.
+        if long_digit_run(loc.rsplit_once(':').map_or(loc, |(p, _)| p)) {
+            return false;
+        }
         if let Some(rules) = self.app(app) {
             if !rules.mpv_modules.is_empty() {
                 return self.mpv_location.is_match(loc)
@@ -153,7 +158,7 @@ impl Schema {
         if f == "?" {
             return true;
         }
-        if f.len() > 200 {
+        if f.len() > 200 || long_digit_run(f) {
             return false;
         }
         match self.frame.captures(f) {
@@ -181,4 +186,16 @@ impl Schema {
     pub fn valid_fingerprint(&self, f: &str) -> bool {
         self.fingerprint.is_match(f)
     }
+}
+
+/// True when `s` has 5 or more ASCII digits in a row.
+fn long_digit_run(s: &str) -> bool {
+    let mut run = 0;
+    for b in s.bytes() {
+        run = if b.is_ascii_digit() { run + 1 } else { 0 };
+        if run >= 5 {
+            return true;
+        }
+    }
+    false
 }

@@ -103,6 +103,22 @@
    "gpu": "NVIDIA GeForce RTX 4070",
    "ram": "32GB 級",
    "fingerprint": "c1029160a502b4f1"
+  },
+  {
+   "app": "AzuMeowClean",
+   "version": "12.0.2-azu.1",
+   "kind": "panic",
+   "code": "E1203",
+   "location": "krokiet/src/a.rs:123456",
+   "frames": [
+    "krokiet::x86_64",
+    "krokiet::main"
+   ],
+   "os": "Windows 11 26300",
+   "cpu": "AMD Ryzen 7 7800X3D",
+   "gpu": "NVIDIA GeForce RTX 4070",
+   "ram": "32GB 級",
+   "fingerprint": "2539e572543c0565"
   }
  ],
  "invalid": {
@@ -533,6 +549,39 @@
    ],
    "os": "Windows 11 26300",
    "cpu": "Intel Xeon ALICE SMITH",
+   "gpu": "NVIDIA GeForce RTX 4070",
+   "ram": "32GB 級",
+   "fingerprint": "cf7726e1e2588e06"
+  },
+  "phone number in location": {
+   "app": "AzuMeowClean",
+   "version": "12.0.2-azu.1",
+   "kind": "panic",
+   "code": "E1203",
+   "location": "krokiet/src/user_0912345678.rs:12",
+   "frames": [
+    "krokiet::model::load",
+    "?",
+    "krokiet::main"
+   ],
+   "os": "Windows 11 26300",
+   "cpu": "AMD Ryzen 7 7800X3D",
+   "gpu": "NVIDIA GeForce RTX 4070",
+   "ram": "32GB 級",
+   "fingerprint": "c6ce8c13f6386e82"
+  },
+  "account number in frame": {
+   "app": "AzuMeowClean",
+   "version": "12.0.2-azu.1",
+   "kind": "panic",
+   "code": "E1203",
+   "location": "krokiet/src/model.rs:214",
+   "frames": [
+    "krokiet::customer_12345",
+    "krokiet::main"
+   ],
+   "os": "Windows 11 26300",
+   "cpu": "AMD Ryzen 7 7800X3D",
    "gpu": "NVIDIA GeForce RTX 4070",
    "ram": "32GB 級",
    "fingerprint": "cf7726e1e2588e06"

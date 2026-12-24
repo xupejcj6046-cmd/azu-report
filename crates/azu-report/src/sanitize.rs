@@ -252,6 +252,14 @@ mod tests {
     }
 
     #[test]
+    fn long_digit_runs_are_dropped_before_sending() {
+        assert_eq!(location(A, r"D:\a\krokiet\src\user_0912345678.rs:12:3"), "");
+        assert_eq!(location(A, r"D:\a\krokiet\src\model.rs:123456:3"), "krokiet/src/model.rs:123456");
+        assert_eq!(frame(A, "krokiet::customer_12345::load"), "?");
+        assert_eq!(frame(A, "krokiet::x86_64::load"), "krokiet::x86_64::load");
+    }
+
+    #[test]
     fn location_drops_unknown_or_odd_paths() {
         for bad in [
             r"C:\Users\王曦\secret\src\main.rs:1:1",

@@ -19,8 +19,8 @@ function rootAllowed(app, root) {
 
 const isStr = (v) => typeof v === "string";
 
-// 伺服器另外擋：模組或函式名稱裡連續 5 個以上數字（電話、帳號、編號）。
-// 真的程式碼路徑和函式名稱不會這樣；Rust 端不會送出這種值，所以只在這裡擋。
+// 模組或函式名稱裡連續 5 個以上數字（電話、帳號、編號）不收；行號不算。
+// 跟 Rust 端 schema.rs 的 long_digit_run 同一條規則，Rust 端會先把這種值換成空的或 "?"。
 const LONG_DIGITS = /[0-9]{5,}/;
 
 export function validLocation(app, loc) {
