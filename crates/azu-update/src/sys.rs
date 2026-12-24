@@ -7,7 +7,8 @@ use std::process::{Child, Command};
 use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE, WAIT_OBJECT_0};
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 
 #[cfg(windows)]
@@ -23,6 +24,30 @@ pub fn process_alive(pid: u32) -> bool {
         CloseHandle(h);
         ok && code == STILL_ACTIVE as u32
     }
+}
+
+/// When the process started (FILETIME as one number), or None if it is gone.
+#[cfg(windows)]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    // SAFETY: the handle is checked and closed here; the FILETIMEs outlive the call.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (zero(), zero(), zero(), zero());
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
+        CloseHandle(h);
+        ok.then(|| (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+    }
+}
+
+/// The process `pid` is running and is the one that started at `started`
+/// (0 = start time unknown: only check that it runs).
+pub fn same_process_alive(pid: u32, started: u64) -> bool {
+    process_alive(pid) && (started == 0 || process_start_time(pid) == Some(started))
 }
 
 /// Waits until the process has ended; false on timeout.
@@ -89,6 +114,10 @@ pub fn open_page(url: &str) -> bool {
 #[cfg(not(windows))]
 pub fn process_alive(_pid: u32) -> bool {
     false
+}
+#[cfg(not(windows))]
+pub fn process_start_time(_pid: u32) -> Option<u64> {
+    None
 }
 #[cfg(not(windows))]
 pub fn wait_for_exit(_pid: u32, _timeout_ms: u32) -> bool {

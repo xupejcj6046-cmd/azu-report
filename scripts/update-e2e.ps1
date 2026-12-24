@@ -14,6 +14,7 @@ New-Item -ItemType Directory -Force $bin, $srv, $app | Out-Null
 Push-Location $repo
 try {
   cargo build -q -p azu-update-tool 2>&1 | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw '編譯 azu-update-tool 失敗' }
   $tool = Join-Path $repo 'target\debug\azu-update-tool.exe'
   foreach ($v in @(@('1.0.0', $false), @('1.1.0', $false), @('1.2.0', $true), @('1.3.0', $false), @('1.0.5', $false))) {
     $env:AZU_DEMO_VERSION = $v[0]
@@ -42,23 +43,33 @@ function Publish([string]$ver, [string]$data, [switch]$NoSign) {
   $notes = Join-Path $stage 'notes.txt'; [IO.File]::WriteAllText($notes, "測試版 $ver")
   & $tool manifest --app AzuDemo --version $ver --repo test/demo --tag $tag --kind portable --notes $notes --root $stage --out $latest --server "http://127.0.0.1:$Port/" AzuDemo.exe data/demo.txt | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "清單 $ver 失敗" }
-  if (-not $NoSign) { & $tool sign --key (Join-Path $key 'azu-update-private.key') --in (Join-Path $latest 'azu-update.json') | Out-Null }
+  if (-not $NoSign) {
+    & $tool sign --key (Join-Path $key 'azu-update-private.key') --in (Join-Path $latest 'azu-update.json') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "簽 $ver 失敗" }
+  }
 }
 $log = Join-Path $app 'demo-log.txt'
 function Run-Update([int]$waitFor = 0, [string]$until = '') {
   $p = Start-Process -FilePath (Join-Path $app 'AzuDemo.exe') -ArgumentList '--update' -WorkingDirectory $app -PassThru -WindowStyle Hidden
-  $p.WaitForExit(30000) | Out-Null
+  if (-not $p.WaitForExit(30000)) { Check $false "程式 30 秒內沒結束" }
   if ($until) {
-    $deadline = (Get-Date).AddSeconds($waitFor)
-    while ((Get-Date) -lt $deadline) { if ((Test-Path $log) -and (Get-Content $log -Raw -Encoding UTF8) -match $until) { break }; Start-Sleep -Milliseconds 300 }
+    $deadline = (Get-Date).AddSeconds($waitFor); $seen = $false
+    while ((Get-Date) -lt $deadline) { if ((Test-Path $log) -and (Get-Content $log -Raw -Encoding UTF8) -match $until) { $seen = $true; break }; Start-Sleep -Milliseconds 300 }
+    if (-not $seen) {
+      Check $false "$waitFor 秒內沒等到「$until」"
+      "    紀錄："; if (Test-Path $log) { Get-Content $log -Encoding UTF8 | ForEach-Object { "      $_" } }
+    }
   }
+  # 等這一輪開出來的示範程式都結束，下一個情況才開始
+  $end = (Get-Date).AddSeconds(15)
+  while ((Get-Date) -lt $end -and @(Get-Process AzuDemo, MyDemo -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Root*" }).Count) { Start-Sleep -Milliseconds 300 }
   Start-Sleep -Seconds 1
 }
 function Log-Text { if (Test-Path $log) { Get-Content $log -Raw -Encoding UTF8 } else { '' } }
 function Reset-Log { Remove-Item $log -ErrorAction SilentlyContinue }
 
 "== 伺服器 http://127.0.0.1:$Port/"
-$server = Start-Process -FilePath python -ArgumentList '-m', 'http.server', $Port, '--bind', '127.0.0.1', '--directory', $srv -PassThru -WindowStyle Hidden
+$server = Start-Process -FilePath python -ArgumentList '-m', 'http.server', $Port, '--bind', '127.0.0.1', '--directory', "`"$srv`"" -PassThru -WindowStyle Hidden
 try {
   Start-Sleep -Seconds 2
   Copy-Item (Join-Path $bin '1.0.0\AzuDemo.exe') (Join-Path $app 'AzuDemo.exe')

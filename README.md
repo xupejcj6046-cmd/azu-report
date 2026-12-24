@@ -99,7 +99,9 @@ rep.finish();        // 正常結束時刪掉記號檔
 
 - **新版 90 秒內沒回報**（開不起來、閃退）：自動換回舊版並重開，舊版開啟時會收到「換回舊版」的通知。
 - **檔案被別的程式開著**：換到一半就停，全部換回。
-- **換到一半斷電**：下次開啟依照日誌（`.azu-update\journal.json`）把檔案換回。
+- **換到一半斷電**：下次開啟依照日誌（`.azu-update\journal.json`）把檔案換回。換回時先把舊檔複製到旁邊、寫進磁碟後才蓋過去，換回途中再斷電也不會留下寫一半的程式，下次開啟會接著換完。
+- **日誌讀不到或內容不對**：不清任何東西，備份留著，下次開啟再試。
+- **下載後檔案被動過**：小幫手換檔前會再對一次 SHA-256，不符就不換。
 - **新版沒有小幫手在看，連開 2 次都沒回報**：第 3 次開啟時換回。
 - **程式資料夾不能寫**（唯讀隨身碟、沒權限、程式設成唯讀），或**程式改過檔名**：回傳 `NeedsManual`，由程式開下載頁讓使用者自己換。
 
@@ -112,6 +114,9 @@ rep.finish();        // 正常結束時刪掉記號檔
 ```rust
 fn main() {
     if azu_update::run_helper_if_asked() { return; }          // 一定要放第一行，比錯誤回報和單一視窗檢查都早
+    // VERSION 要寫成完整的常數，跟發版用的版本一字不差，例如
+    // const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-azu.1");
+    // 對不上的話新版永遠「沒開成功」，每次都會被換回舊版；發版腳本會在 exe 裡找這串字。
     let up = azu_update::Config::new("AzuMeowClean", VERSION, "xupejcj6046-cmd/AzuMeowClean", azu_update::Kind::Portable);
     let notice = azu_update::startup(&up);                     // RolledBack 要告訴使用者一次
     // ……主視窗出來後……

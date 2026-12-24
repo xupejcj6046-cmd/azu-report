@@ -196,14 +196,7 @@ fn can_write_here(l: &Layout, m: &Manifest) -> bool {
 }
 
 fn take_lock(l: &Layout) -> Result<fs::File, Error> {
-    let mut o = fs::OpenOptions::new();
-    o.create(true).write(true).truncate(false);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        o.share_mode(0);
-    }
-    o.open(l.work.join("lock")).map_err(|_| Error::Busy)
+    swap::open_lock(l).map_err(|_| Error::Busy)
 }
 
 /// Downloads every file into the work folder and checks size and SHA-256.
@@ -211,10 +204,15 @@ fn take_lock(l: &Layout) -> Result<fs::File, Error> {
 pub fn download(cfg: &Config, update: &Update, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<Ready, Error> {
     let l = cfg.layout();
     let m = &update.manifest;
-    if let Some(j) = swap::read_journal(&l) {
-        if j.state != State::Staged {
-            return Err(Error::Busy);
-        }
+    // The update must still fit this program as it is now (an `Update` kept from
+    // earlier, or from another program's `Config`, is checked again).
+    let prefix = cfg.release_prefix();
+    let expect = Expect { app: &cfg.app, arch: arch(), kind: cfg.kind, current_version: &cfg.version, release_prefix: &prefix };
+    manifest::check(m, &expect).map_err(Error::Manifest)?;
+    match swap::load_journal(&l) {
+        Ok(None) => {}
+        Ok(Some(j)) if j.state == State::Staged => {}
+        _ => return Err(Error::Busy),
     }
     // The program was renamed (or the list does not carry it): the new version would
     // land next to it under another name, so let the user download it instead.
@@ -227,11 +225,12 @@ pub fn download(cfg: &Config, update: &Update, cancel: &AtomicBool, progress: &m
     let _ = fs::remove_dir_all(l.work.join("staged"));
     let total: u64 = m.files.iter().map(|f| f.size).sum();
     let existing: u64 = m.files.iter().filter_map(|f| fs::metadata(l.target(&f.name)).ok()).map(|md| md.len()).sum();
-    let need = total + existing + SPARE_BYTES;
-    if let Some(free) = sys::free_space(&l.work) {
-        if free < need {
-            return Err(Error::DiskSpace { need, free });
-        }
+    // Download + backup of what it replaces + the helper copy of the program.
+    let helper = fs::metadata(&cfg.exe).map(|md| md.len()).unwrap_or(0);
+    let need = total + existing + helper + SPARE_BYTES;
+    let free = sys::free_space(&l.work).ok_or_else(|| Error::Io("free space".into()))?;
+    if free < need {
+        return Err(Error::DiskSpace { need, free });
     }
     let mut done_before = 0u64;
     for f in &m.files {
@@ -266,9 +265,11 @@ pub fn download(cfg: &Config, update: &Update, cancel: &AtomicBool, progress: &m
         to: m.version.clone(),
         state: State::Staged,
         files: m.files.iter().map(|f| f.name.clone()).collect(),
+        sha256: m.files.iter().map(|f| f.sha256.clone()).collect(),
         existed: Vec::new(),
         launches: 0,
         helper_pid: 0,
+        helper_started: 0,
         reason: String::new(),
     };
     swap::write_journal(&l, &journal).map_err(io)?;
@@ -287,6 +288,7 @@ impl Ready {
         let l = &self.layout;
         match self.cfg.kind {
             Kind::Installer => {
+                swap::verify_staged(l, &self.journal).map_err(Error::BadFile)?;
                 let setup = l.staged(&self.journal.files[0]);
                 sys::spawn_detached(&setup, &[], &l.work).map_err(io)?;
                 Ok(())
@@ -301,6 +303,7 @@ impl Ready {
                 let name = self.cfg.exe_name();
                 let child = sys::spawn_detached(&helper, &[HELPER_ARG, &pid, &base, &name], &l.work).map_err(io)?;
                 self.journal.helper_pid = child.id();
+                self.journal.helper_started = sys::process_start_time(child.id()).unwrap_or(0);
                 swap::write_journal(l, &self.journal).map_err(io)?;
                 Ok(())
             }
@@ -324,14 +327,17 @@ pub enum Notice {
 /// interrupted update. If the running program itself had to be put back, it starts
 /// the previous version and quits this process.
 pub fn startup(cfg: &Config) -> Notice {
-    match swap::on_start(&cfg.layout(), &cfg.version, Some(&cfg.exe), sys::process_alive) {
+    match swap::on_start(&cfg.layout(), &cfg.version, Some(&cfg.exe), sys::same_process_alive) {
         Found::Nothing => Notice::None,
         Found::Trial => Notice::Trial,
         Found::Busy => Notice::Busy,
         Found::RolledBack { to, reason } => Notice::RolledBack { version: to, reason },
-        Found::Restart { .. } => {
-            let _ = sys::spawn_detached(&cfg.exe, &[], &cfg.base);
-            std::process::exit(0);
+        Found::Restart { to, reason } => {
+            if sys::spawn_detached(&cfg.exe, &[], &cfg.base).is_ok() {
+                std::process::exit(0);
+            }
+            // Could not start the old version again: carry on in this process.
+            Notice::RolledBack { version: to, reason }
         }
     }
 }
@@ -372,21 +378,36 @@ pub fn run_helper_if_asked() -> bool {
 
 fn helper(pid: u32, base: &Path, exe_name: &str) {
     let l = Layout::new(base);
+    if !swap::read_journal(&l).is_some_and(|j| j.state == State::BackedUp) {
+        return;
+    }
+    let exe = l.target(exe_name);
+    let closed = sys::wait_for_exit(pid, CLOSE_WAIT_MS);
+    // Read it again only now: the program wrote this helper's PID after starting it.
     let Some(mut j) = swap::read_journal(&l) else { return };
     if j.state != State::BackedUp {
         return;
     }
-    let exe = l.target(exe_name);
-    if !sys::wait_for_exit(pid, CLOSE_WAIT_MS) {
+    if !closed {
         // The program did not close: change nothing; the next start cleans up.
         j.helper_pid = 0;
         j.reason = "still running".into();
         let _ = swap::write_journal(&l, &j);
         return;
     }
-    if let Err(name) = swap::swap_in(&l, &mut j) {
-        let _ = swap::roll_back(&l, &mut j, None, &format!("locked:{name}"));
-        let _ = sys::spawn_detached(&exe, &[], base);
+    // From here on the journal names this process as the helper.
+    j.helper_pid = std::process::id();
+    j.helper_started = sys::process_start_time(j.helper_pid).unwrap_or(0);
+    // The downloaded files waited on disk: check them once more against the list.
+    let swapped = swap::verify_staged(&l, &j)
+        .map_err(|name| format!("changed:{name}"))
+        .and_then(|()| swap::swap_in(&l, &mut j).map_err(|name| format!("locked:{name}")));
+    if let Err(reason) = swapped {
+        // Start the old version only once it is really back; otherwise the next
+        // start finishes the roll back.
+        if swap::roll_back(&l, &mut j, None, &reason).is_ok() {
+            let _ = sys::spawn_detached(&exe, &[], base);
+        }
         return;
     }
     let Ok(mut child) = sys::spawn_detached(&exe, &[], base) else {

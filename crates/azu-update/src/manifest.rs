@@ -102,11 +102,13 @@ pub fn safe_name(name: &str) -> bool {
         return false;
     }
     parts.iter().all(|p| {
-        let stem = p.split('.').next().unwrap_or("").to_ascii_uppercase();
-        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.len() == 4
-                && stem.as_bytes()[3].is_ascii_digit());
+        let stem = p.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        // COM1–9 / LPT1–9, also with ¹ ² ³ (Windows treats those as devices too).
+        let rest: Vec<char> = stem.chars().skip(3).collect();
+        let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && rest.len() == 1
+            && (rest[0].is_ascii_digit() || "¹²³".contains(rest[0]));
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered;
         !p.is_empty()
             && *p != "."
             && *p != ".."
@@ -122,7 +124,12 @@ fn is_hex64(s: &str) -> bool {
 }
 
 fn url_ok(url: &str, prefix: &str) -> bool {
-    url.starts_with(prefix) && url.len() <= 2048 && !url.contains("..") && url.bytes().all(|b| b.is_ascii_graphic())
+    url.starts_with(prefix)
+        && url.len() <= 2048
+        && !url.contains("..")
+        && !url[prefix.len()..].starts_with('/')
+        && !url[prefix.len()..].contains("//")
+        && url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'%' | b'\\' | b'?' | b'#'))
 }
 
 pub fn check(m: &Manifest, e: &Expect<'_>) -> Result<(), Problem> {
@@ -236,7 +243,7 @@ mod tests {
         for bad in [
             "../evil.exe", "a/../../x", "C:/Windows/x.exe", "/abs.exe", "a\\b.exe", "x:stream", "con", "Con.txt",
             "lpt1.log", "a/./b", "a//b", "trailing.", "space ", ".azu-update/journal.json", ".AZU-UPDATE/x", "",
-            "tab\tname",
+            "tab\tname", "COM¹", "lpt².txt", "com³.log",
         ] {
             assert!(!safe_name(bad), "{bad:?}");
             let mut m = good();
@@ -256,6 +263,11 @@ mod tests {
         let mut m = good();
         m.files[0].url = format!("{PREFIX}download/../../other/x.exe");
         assert!(matches!(check(&m, &expect()), Err(Problem::FileUrl(_))));
+        for odd in ["download/v1/%2e%2e%2fx.exe", "download/v1\\x.exe", "download//v1/x.exe", "download/v1/x.exe?x=1", "download/v1/x.exe#a"] {
+            let mut m = good();
+            m.files[0].url = format!("{PREFIX}{odd}");
+            assert!(matches!(check(&m, &expect()), Err(Problem::FileUrl(_))), "{odd}");
+        }
         let mut m = good();
         m.files[0].sha256 = "A".repeat(64);
         assert!(matches!(check(&m, &expect()), Err(Problem::FileHash(_))));

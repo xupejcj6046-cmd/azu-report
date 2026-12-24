@@ -101,6 +101,7 @@ fn write_manifest(m: &HashMap<String, String>, names: &[String]) -> Result<(), S
     }
     let prefix = format!("{server}{repo}/releases/");
     let mut files = Vec::new();
+    let mut assets: Vec<String> = Vec::new();
     for name in names {
         if !manifest::safe_name(name) {
             return Err(format!("檔名不安全：{name}"));
@@ -109,6 +110,11 @@ fn write_manifest(m: &HashMap<String, String>, names: &[String]) -> Result<(), S
         let (sha256, size) = sha256_file(&path)?;
         // Release assets are flat: a sub folder name uses its last part.
         let asset = name.rsplit('/').next().unwrap_or(name);
+        // Release files sit side by side: two files with one name would share a URL.
+        if assets.iter().any(|a| a.eq_ignore_ascii_case(asset)) {
+            return Err(format!("兩個檔案在 Release 上會同名：{asset}（換一個檔名）"));
+        }
+        assets.push(asset.to_string());
         files.push(FileEntry { name: name.clone(), url: format!("{prefix}download/{tag}/{asset}"), sha256, size });
     }
     let man = Manifest {

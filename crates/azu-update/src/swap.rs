@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::WORK_DIR;
+use crate::manifest::{safe_name, WORK_DIR};
 
 /// Starts of the new version that may end without "started" before it is put back.
 pub const MAX_UNCONFIRMED_STARTS: u32 = 2;
@@ -26,6 +26,8 @@ pub enum State {
     Swapping,
     Swapped,
     Confirmed,
+    /// Putting the old files back; only finishing that is allowed from here.
+    RollingBack,
     RolledBack,
 }
 
@@ -37,6 +39,10 @@ pub struct Journal {
     pub state: State,
     /// Relative names, as in the update list.
     pub files: Vec<String>,
+    /// SHA-256 of each new file, from the signed list: checked again right before
+    /// the swap and before an installer runs.
+    #[serde(default)]
+    pub sha256: Vec<String>,
     /// Whether each file was there before (otherwise a roll back removes it).
     #[serde(default)]
     pub existed: Vec<bool>,
@@ -46,6 +52,10 @@ pub struct Journal {
     /// The helper process that is swapping, while it runs.
     #[serde(default)]
     pub helper_pid: u32,
+    /// When that process started (Windows FILETIME), so a reused PID is not taken
+    /// for the helper. 0 = unknown.
+    #[serde(default)]
+    pub helper_started: u64,
     /// Why it was put back: `locked:<name>`, `start`, `power`, `crash`.
     #[serde(default)]
     pub reason: String,
@@ -84,8 +94,78 @@ impl Layout {
     }
 }
 
+/// The journal: `Ok(None)` when there is none; `Err` when it is there but cannot
+/// be read or makes no sense (then nothing may be cleaned up: the backup may be
+/// the only copy of the old version).
+/// The journal file is there but cannot be trusted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BadJournal;
+
+pub fn load_journal(l: &Layout) -> Result<Option<Journal>, BadJournal> {
+    let bytes = match fs::read(l.journal()) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(BadJournal),
+    };
+    let j: Journal = serde_json::from_slice(&bytes).map_err(|_| BadJournal)?;
+    let sane = !j.files.is_empty()
+        && j.files.iter().all(|n| safe_name(n))
+        && (j.existed.is_empty() || j.existed.len() == j.files.len())
+        && (j.sha256.is_empty() || j.sha256.len() == j.files.len());
+    if sane {
+        Ok(Some(j))
+    } else {
+        Err(BadJournal)
+    }
+}
+
 pub fn read_journal(l: &Layout) -> Option<Journal> {
-    serde_json::from_slice(&fs::read(l.journal()).ok()?).ok()
+    load_journal(l).ok().flatten()
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            return Some(crate::sign::hex(&h.finalize()));
+        }
+        h.update(&buf[..n]);
+    }
+}
+
+/// Every staged file is still the one the signed list describes. Returns the
+/// first name that is not.
+pub fn verify_staged(l: &Layout, j: &Journal) -> Result<(), String> {
+    for (i, name) in j.files.iter().enumerate() {
+        let want = j.sha256.get(i).ok_or_else(|| name.clone())?;
+        if file_sha256(&l.staged(name)).as_ref() != Some(want) {
+            return Err(name.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Opens the lock file for this process alone (other openers fail until it is
+/// dropped): only one download or update at a time.
+pub fn open_lock(l: &Layout) -> std::io::Result<fs::File> {
+    let mut o = fs::OpenOptions::new();
+    o.create(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+    }
+    o.open(l.work.join("lock"))
+}
+
+/// Another process (another window of the program) holds the lock right now.
+fn lock_held(l: &Layout) -> bool {
+    l.work.join("lock").is_file() && open_lock(l).is_err()
 }
 
 /// Written to a side file, flushed to disk, then renamed over the old one.
@@ -106,6 +186,21 @@ fn copy_synced(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     fs::copy(from, to)?;
     fs::OpenOptions::new().write(true).open(to)?.sync_all()
+}
+
+/// Puts `backup` in place of `target` without a moment where `target` is half
+/// written: copy next to it, flush, then rename over it. A running exe cannot be
+/// replaced, only renamed, so it is first moved into `trash`.
+fn restore_file(l: &Layout, backup: &Path, target: &Path, running: bool, n: usize) -> std::io::Result<()> {
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".azu-restore");
+    let tmp = PathBuf::from(tmp);
+    copy_synced(backup, &tmp)?;
+    if running {
+        fs::create_dir_all(l.trash())?;
+        fs::rename(target, l.trash().join(format!("{}.{}", n, std::process::id())))?;
+    }
+    fs::rename(&tmp, target)
 }
 
 /// Copies every file that will be replaced to `backup/`. Nothing next to the
@@ -164,31 +259,36 @@ fn same_content(a: &Path, b: &Path) -> bool {
 /// moved aside (Windows allows renaming a running exe, not overwriting it).
 /// Returns whether the running program was replaced (it should restart).
 pub fn roll_back(l: &Layout, j: &mut Journal, running: Option<&Path>, reason: &str) -> std::io::Result<bool> {
+    // Every old file must have its copy before anything is touched; otherwise
+    // keep the journal and say so instead of claiming the old version is back.
+    for (i, name) in j.files.iter().enumerate() {
+        if j.existed.get(i).copied().unwrap_or(true) && !l.backup(name).is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("backup of {name}")));
+        }
+    }
+    // From here a stop half way is finished on the next start, never confirmed.
+    j.state = State::RollingBack;
+    j.reason = reason.to_string();
+    write_journal(l, j)?;
     let running = running.and_then(|p| fs::canonicalize(p).ok());
     let mut replaced_running = false;
     for (i, name) in j.files.iter().enumerate() {
         let target = l.target(name);
         let existed = j.existed.get(i).copied().unwrap_or(true);
         let is_running = running.is_some() && fs::canonicalize(&target).ok() == running;
-        if is_running {
-            fs::create_dir_all(l.trash())?;
-            let aside = l.trash().join(format!("{}.{}", i, std::process::id()));
-            fs::rename(&target, aside)?;
-            replaced_running = true;
-        }
         if existed {
             let backup = l.backup(name);
             // A file the swap never reached (or an earlier roll back already put
             // back) is left alone: it may be open in another program.
-            if backup.is_file() && (is_running || !same_content(&backup, &target)) {
-                copy_synced(&backup, &target)?;
+            if is_running || !same_content(&backup, &target) {
+                restore_file(l, &backup, &target, is_running, i)?;
+                replaced_running |= is_running;
             }
         } else if target.is_file() {
             fs::remove_file(&target)?;
         }
     }
     j.state = State::RolledBack;
-    j.reason = reason.to_string();
     write_journal(l, j)?;
     Ok(replaced_running)
 }
@@ -218,16 +318,29 @@ pub enum Found {
     Restart { to: String, reason: String },
 }
 
-/// Called early on every start. `helper_alive` says whether the journal's helper
-/// process is still running.
-pub fn on_start(l: &Layout, current_version: &str, running: Option<&Path>, helper_alive: impl Fn(u32) -> bool) -> Found {
-    let Some(mut j) = read_journal(l) else {
-        if l.work.exists() {
-            clean_up(l);
+/// Called early on every start. `helper_alive(pid, started)` says whether the
+/// journal's helper process is still running (same PID and same start time).
+pub fn on_start(l: &Layout, current_version: &str, running: Option<&Path>, helper_alive: impl Fn(u32, u64) -> bool) -> Found {
+    // Another window is downloading or about to install: leave everything to it.
+    if lock_held(l) {
+        return Found::Busy;
+    }
+    let mut j = match load_journal(l) {
+        Ok(Some(j)) => j,
+        Ok(None) => {
+            if l.work.exists() {
+                clean_up(l);
+            }
+            return Found::Nothing;
         }
-        return Found::Nothing;
+        // There but unreadable (an antivirus holding it, a broken disk): keep the
+        // backup, try again next start.
+        Err(BadJournal) => return Found::Busy,
     };
-    if j.helper_pid != 0 && helper_alive(j.helper_pid) && matches!(j.state, State::BackedUp | State::Swapping) {
+    if j.helper_pid != 0
+        && helper_alive(j.helper_pid, j.helper_started)
+        && matches!(j.state, State::BackedUp | State::Swapping | State::RollingBack)
+    {
         return Found::Busy;
     }
     let undo = |j: &mut Journal, reason: &str| -> Found {
@@ -247,6 +360,10 @@ pub fn on_start(l: &Layout, current_version: &str, running: Option<&Path>, helpe
             Found::Nothing
         }
         State::Swapping => undo(&mut j, "power"),
+        State::RollingBack => {
+            let reason = j.reason.clone();
+            undo(&mut j, &reason)
+        }
         State::Swapped => {
             if current_version != j.to {
                 return undo(&mut j, "power");
@@ -301,9 +418,11 @@ mod tests {
             to: "1.1".into(),
             state: State::Staged,
             files: files.iter().map(|f| f.0.to_string()).collect(),
+            sha256: vec![],
             existed: vec![],
             launches: 0,
             helper_pid: 0,
+            helper_started: 0,
             reason: String::new(),
         };
         write_journal(&l, &j).unwrap();
@@ -314,7 +433,7 @@ mod tests {
         fs::read_to_string(l.target(name)).ok()
     }
 
-    const NOBODY: fn(u32) -> bool = |_| false;
+    const NOBODY: fn(u32, u64) -> bool = |_, _| false;
 
     #[test]
     fn a_full_update_then_confirm_then_clean() {
@@ -371,9 +490,21 @@ mod tests {
     fn a_running_helper_is_left_alone() {
         let (_d, l, mut j) = setup(&[("a.exe", Some("old"), "new")]);
         j.helper_pid = 4242;
+        j.helper_started = 77;
         back_up(&l, &mut j).unwrap();
-        assert_eq!(on_start(&l, "1.0", None, |pid| pid == 4242), Found::Busy);
+        assert_eq!(on_start(&l, "1.0", None, |pid, t| pid == 4242 && t == 77), Found::Busy);
         assert!(l.staged("a.exe").is_file(), "the helper still needs its files");
+    }
+
+    #[test]
+    fn a_download_held_by_another_window_is_left_alone() {
+        let (_d, l, _j) = setup(&[("a.exe", Some("old"), "new")]);
+        let lock = open_lock(&l).unwrap();
+        assert_eq!(on_start(&l, "1.0", None, NOBODY), Found::Busy);
+        assert!(l.staged("a.exe").is_file(), "the other window still needs its download");
+        drop(lock);
+        assert_eq!(on_start(&l, "1.0", None, NOBODY), Found::Nothing);
+        assert!(!l.work.exists());
     }
 
     #[test]
@@ -438,8 +569,59 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let l = Layout::new(dir.path());
         fs::create_dir_all(l.work.join("staged")).unwrap();
-        fs::write(l.work.join("journal.json"), b"not json").unwrap();
         assert_eq!(on_start(&l, "1.0", None, NOBODY), Found::Nothing);
         assert!(!l.work.exists());
+    }
+
+    #[test]
+    fn a_broken_or_strange_journal_keeps_the_backup() {
+        let (_d, l, mut j) = setup(&[("a.exe", Some("old"), "new")]);
+        back_up(&l, &mut j).unwrap();
+        fs::write(l.journal(), b"not json").unwrap();
+        assert_eq!(on_start(&l, "1.0", None, NOBODY), Found::Busy);
+        assert!(l.backup("a.exe").is_file());
+        // A name that leaves the folder is never trusted from the journal either.
+        j.files = vec!["../evil.dll".into()];
+        write_journal(&l, &j).unwrap();
+        assert_eq!(on_start(&l, "1.0", None, NOBODY), Found::Busy);
+        assert!(l.backup("a.exe").is_file());
+    }
+
+    #[test]
+    fn a_missing_backup_is_not_called_rolled_back() {
+        let (_d, l, mut j) = setup(&[("a.exe", Some("old a"), "new a"), ("b.dll", Some("old b"), "new b")]);
+        back_up(&l, &mut j).unwrap();
+        swap_in(&l, &mut j).unwrap();
+        fs::remove_file(l.backup("b.dll")).unwrap();
+        assert!(roll_back(&l, &mut j, None, "start").is_err());
+        assert_eq!(read(&l, "a.exe").as_deref(), Some("new a"), "nothing was touched");
+        assert_eq!(read_journal(&l).unwrap().state, State::Swapped);
+    }
+
+    #[test]
+    fn a_roll_back_stopped_half_way_is_finished_and_never_confirmed() {
+        let (_d, l, mut j) = setup(&[("a.exe", Some("old a"), "new a"), ("b.dll", Some("old b"), "new b")]);
+        back_up(&l, &mut j).unwrap();
+        swap_in(&l, &mut j).unwrap();
+        // The roll back wrote its state, put a.exe back, then the power went.
+        j.state = State::RollingBack;
+        j.reason = "start".into();
+        write_journal(&l, &j).unwrap();
+        fs::copy(l.backup("a.exe"), l.target("a.exe")).unwrap();
+        assert!(!confirm(&l, "1.1"), "a half rolled back update is never confirmed");
+        assert!(matches!(on_start(&l, "1.1", None, NOBODY), Found::RolledBack { reason, .. } if reason == "start"));
+        assert_eq!(read(&l, "b.dll").as_deref(), Some("old b"));
+        assert!(!l.target("a.exe.azu-restore").exists());
+    }
+
+    #[test]
+    fn a_changed_staged_file_is_caught_before_the_swap() {
+        let (_d, l, mut j) = setup(&[("a.exe", Some("old"), "new")]);
+        j.sha256 = vec![file_sha256(&l.staged("a.exe")).unwrap()];
+        assert_eq!(verify_staged(&l, &j), Ok(()));
+        fs::write(l.staged("a.exe"), "evil").unwrap();
+        assert_eq!(verify_staged(&l, &j), Err("a.exe".into()));
+        j.sha256.clear();
+        assert!(verify_staged(&l, &j).is_err(), "no hashes: nothing is trusted");
     }
 }
