@@ -1,0 +1,414 @@
+//! azu-update：阿梓系列的一鍵更新。
+//!
+//! ```ignore
+//! fn main() {
+//!     // 第一行：更新小幫手模式就做完換檔後結束（不要先開視窗、不要先開錯誤回報）
+//!     if azu_update::run_helper_if_asked() { return; }
+//!     let up = azu_update::Config::new("AzuMeowClean", "12.0.2-azu.2", "owner/AzuMeowClean", azu_update::Kind::Portable);
+//!     match azu_update::startup(&up) { ... }   // 斷電復原、換回舊版的通知
+//!     // ……主視窗出來以後……
+//!     azu_update::confirm_started(&up);         // 新版開成功，舊版才刪
+//!     // 使用者按「檢查更新」（放在背景執行緒）：
+//!     if let Ok(Some(update)) = azu_update::check(&up) {
+//!         // 顯示 update.notes，使用者按「下載並更新」才往下
+//!         let ready = azu_update::download(&up, &update, &cancel, &mut |done, total| ...)?;
+//!         ready.install_and_restart()?;          // 成功就馬上結束程式
+//!     }
+//! }
+//! ```
+//!
+//! - 更新清單（`azu-update.json`）用 Ed25519 簽名，程式只認內建的公鑰；
+//!   程式名、架構、種類不對，或版本沒有比較新，就不裝。
+//! - 每個檔案驗大小和 SHA-256；檔名不能跑出程式資料夾。
+//! - 換檔前先備份；新版回報「開好了」才刪備份；新版開不起來、換到一半斷電、
+//!   檔案被鎖住，都會換回舊版。
+//! - 資料夾不能寫（唯讀隨身碟、沒權限）就回 `NeedsManual`，由程式開下載頁；
+//!   絕不要求系統管理員權限。
+
+pub mod http;
+pub mod manifest;
+pub mod sign;
+pub mod swap;
+pub mod sys;
+pub mod version;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+pub use manifest::Kind;
+use manifest::{Expect, Manifest, Problem};
+use swap::{Found, Journal, Layout, State};
+
+const HELPER_ARG: &str = "--azu-update-helper";
+/// How long the helper waits for the program to close.
+const CLOSE_WAIT_MS: u32 = 120_000;
+/// How long the new version has to say it started.
+const START_WAIT: Duration = Duration::from_secs(90);
+/// Kept free on the disk beyond what the update needs.
+const SPARE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub app: String,
+    pub version: String,
+    pub repo: String,
+    pub kind: Kind,
+    exe: PathBuf,
+    base: PathBuf,
+    state_dir: PathBuf,
+    server: String,
+    extra_keys: Vec<(String, [u8; 32])>,
+}
+
+impl Config {
+    /// `app`: English name in the update list; `repo`: `owner/name` on GitHub.
+    pub fn new(app: &str, version: &str, repo: &str, kind: Kind) -> Self {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let base = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+        let state_dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(app).join("azu-update");
+        Config {
+            app: app.into(),
+            version: version.into(),
+            repo: repo.into(),
+            kind,
+            exe,
+            base,
+            state_dir,
+            server: "https://github.com/".into(),
+            extra_keys: Vec::new(),
+        }
+    }
+
+    /// Tests only: a server on this computer instead of GitHub.
+    #[cfg(feature = "test-keys")]
+    pub fn with_test_server(mut self, url: &str) -> Self {
+        let mut s = url.to_string();
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        self.server = s;
+        self
+    }
+
+    /// Tests only: trust one more public key (64 hex digits).
+    #[cfg(feature = "test-keys")]
+    pub fn with_test_key(mut self, id: &str, public_hex: &str) -> Self {
+        if let Some(k) = sign::unhex::<32>(public_hex) {
+            self.extra_keys.push((id.into(), k));
+        }
+        self
+    }
+
+    fn release_prefix(&self) -> String {
+        format!("{}{}/releases/", self.server, self.repo)
+    }
+
+    /// The release page list, for "download it yourself".
+    pub fn releases_page(&self) -> String {
+        format!("{}{}/releases/latest", self.server, self.repo)
+    }
+
+    fn layout(&self) -> Layout {
+        match self.kind {
+            Kind::Portable => Layout::new(&self.base),
+            Kind::Installer => Layout::new(&self.state_dir),
+        }
+    }
+
+    fn exe_name(&self) -> String {
+        self.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    pub version: String,
+    /// Plain text from the signed list: show it before downloading.
+    pub notes: String,
+    /// Release page of this version.
+    pub page: String,
+    manifest: Manifest,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Network,
+    /// The list or its signature does not check out: never install.
+    Signature,
+    Manifest(Problem),
+    /// Another update is running.
+    Busy,
+    /// This folder cannot be written: open `page` so the user can download it.
+    NeedsManual { page: String },
+    DiskSpace { need: u64, free: u64 },
+    /// A downloaded file is not what the list says.
+    BadFile(String),
+    Cancelled,
+    Io(String),
+}
+
+fn arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
+/// Downloads and checks the signed update list. `Ok(None)`: nothing newer.
+pub fn check(cfg: &Config) -> Result<Option<Update>, Error> {
+    let prefix = cfg.release_prefix();
+    let body = http::get_bytes(&format!("{prefix}latest/download/{}", manifest::MANIFEST_NAME), manifest::MAX_MANIFEST_BYTES)
+        .map_err(|_| Error::Network)?;
+    let sig = http::get_bytes(&format!("{prefix}latest/download/{}", manifest::SIGNATURE_NAME), 4096).map_err(|_| Error::Network)?;
+    let sig = String::from_utf8(sig).map_err(|_| Error::Signature)?;
+    if !sign::verify(&body, &sig, &sign::trusted_keys(&cfg.extra_keys)) {
+        return Err(Error::Signature);
+    }
+    let m = manifest::parse(&body).ok_or(Error::Manifest(Problem::Format))?;
+    let expect = Expect { app: &cfg.app, arch: arch(), kind: cfg.kind, current_version: &cfg.version, release_prefix: &prefix };
+    match manifest::check(&m, &expect) {
+        Ok(()) => Ok(Some(Update { version: m.version.clone(), notes: m.notes.clone(), page: m.page.clone(), manifest: m })),
+        Err(Problem::NotNewer) => Ok(None),
+        Err(p) => Err(Error::Manifest(p)),
+    }
+}
+
+/// Downloaded, checked and ready to put in place.
+pub struct Ready {
+    cfg: Config,
+    layout: Layout,
+    journal: Journal,
+    _lock: fs::File,
+}
+
+fn io(e: std::io::Error) -> Error {
+    Error::Io(e.kind().to_string())
+}
+
+fn can_write_here(l: &Layout, m: &Manifest) -> bool {
+    if fs::create_dir_all(&l.work).is_err() {
+        return false;
+    }
+    let probe = l.work.join("probe.tmp");
+    if fs::write(&probe, b"x").is_err() || fs::remove_file(&probe).is_err() {
+        return false;
+    }
+    m.files.iter().all(|f| fs::metadata(l.target(&f.name)).map_or(true, |md| !md.permissions().readonly()))
+}
+
+fn take_lock(l: &Layout) -> Result<fs::File, Error> {
+    let mut o = fs::OpenOptions::new();
+    o.create(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+    }
+    o.open(l.work.join("lock")).map_err(|_| Error::Busy)
+}
+
+/// Downloads every file into the work folder and checks size and SHA-256.
+/// `progress(done, total)` in bytes. Nothing next to the program changes.
+pub fn download(cfg: &Config, update: &Update, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<Ready, Error> {
+    let l = cfg.layout();
+    let m = &update.manifest;
+    if let Some(j) = swap::read_journal(&l) {
+        if j.state != State::Staged {
+            return Err(Error::Busy);
+        }
+    }
+    if cfg.kind == Kind::Portable && !can_write_here(&l, m) {
+        return Err(Error::NeedsManual { page: update.page.clone() });
+    }
+    fs::create_dir_all(&l.work).map_err(|_| Error::NeedsManual { page: update.page.clone() })?;
+    let lock = take_lock(&l)?;
+    let _ = fs::remove_dir_all(l.work.join("staged"));
+    let total: u64 = m.files.iter().map(|f| f.size).sum();
+    let existing: u64 = m.files.iter().filter_map(|f| fs::metadata(l.target(&f.name)).ok()).map(|md| md.len()).sum();
+    let need = total + existing + SPARE_BYTES;
+    if let Some(free) = sys::free_space(&l.work) {
+        if free < need {
+            return Err(Error::DiskSpace { need, free });
+        }
+    }
+    let mut done_before = 0u64;
+    for f in &m.files {
+        let path = l.staged(&f.name);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(io)?;
+        }
+        let mut file = fs::File::create(&path).map_err(io)?;
+        let got = http::get_to_file(&f.url, f.size, &mut file, cancel, &mut |n| progress(done_before + n, total));
+        drop(file);
+        let ok = match got {
+            Ok((size, hash)) => size == f.size && hash == f.sha256,
+            Err(http::Fail::Cancelled) => {
+                let _ = fs::remove_dir_all(l.work.join("staged"));
+                return Err(Error::Cancelled);
+            }
+            Err(http::Fail::Write) => return Err(Error::Io("write".into())),
+            Err(_) => {
+                let _ = fs::remove_dir_all(l.work.join("staged"));
+                return Err(Error::Network);
+            }
+        };
+        if !ok {
+            let _ = fs::remove_dir_all(l.work.join("staged"));
+            return Err(Error::BadFile(f.name.clone()));
+        }
+        done_before += f.size;
+    }
+    let journal = Journal {
+        app: cfg.app.clone(),
+        from: cfg.version.clone(),
+        to: m.version.clone(),
+        state: State::Staged,
+        files: m.files.iter().map(|f| f.name.clone()).collect(),
+        existed: Vec::new(),
+        launches: 0,
+        helper_pid: 0,
+        reason: String::new(),
+    };
+    swap::write_journal(&l, &journal).map_err(io)?;
+    Ok(Ready { cfg: cfg.clone(), layout: l, journal, _lock: lock })
+}
+
+impl Ready {
+    pub fn version(&self) -> &str {
+        &self.journal.to
+    }
+
+    /// Portable: backs up, starts the helper that swaps the files once this program
+    /// has closed, and returns: **quit right away** after `Ok`. Installer: starts the
+    /// downloaded installer; quit as well.
+    pub fn install_and_restart(mut self) -> Result<(), Error> {
+        let l = &self.layout;
+        match self.cfg.kind {
+            Kind::Installer => {
+                let setup = l.staged(&self.journal.files[0]);
+                sys::spawn_detached(&setup, &[], &l.work).map_err(io)?;
+                Ok(())
+            }
+            Kind::Portable => {
+                let helper = l.helper_dir().join(self.cfg.exe_name());
+                fs::create_dir_all(l.helper_dir()).map_err(io)?;
+                fs::copy(&self.cfg.exe, &helper).map_err(io)?;
+                swap::back_up(l, &mut self.journal).map_err(io)?;
+                let pid = std::process::id().to_string();
+                let base = l.base.to_string_lossy().into_owned();
+                let name = self.cfg.exe_name();
+                let child = sys::spawn_detached(&helper, &[HELPER_ARG, &pid, &base, &name], &l.work).map_err(io)?;
+                self.journal.helper_pid = child.id();
+                swap::write_journal(l, &self.journal).map_err(io)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// What the start found; show `RolledBack` to the user once.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Notice {
+    None,
+    /// This version is new: call `confirm_started` once the window is up.
+    Trial,
+    /// An update is being put in place right now.
+    Busy,
+    /// The update to `version` did not work and the previous version is back.
+    RolledBack { version: String, reason: String },
+}
+
+/// Call first thing in `main` (after `run_helper_if_asked`). Finishes or undoes an
+/// interrupted update. If the running program itself had to be put back, it starts
+/// the previous version and quits this process.
+pub fn startup(cfg: &Config) -> Notice {
+    match swap::on_start(&cfg.layout(), &cfg.version, Some(&cfg.exe), sys::process_alive) {
+        Found::Nothing => Notice::None,
+        Found::Trial => Notice::Trial,
+        Found::Busy => Notice::Busy,
+        Found::RolledBack { to, reason } => Notice::RolledBack { version: to, reason },
+        Found::Restart { .. } => {
+            let _ = sys::spawn_detached(&cfg.exe, &[], &cfg.base);
+            std::process::exit(0);
+        }
+    }
+}
+
+/// The new version is up and running: the helper stops watching and the backup
+/// is removed a few seconds later.
+pub fn confirm_started(cfg: &Config) {
+    let l = cfg.layout();
+    if swap::confirm(&l, &cfg.version) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            if swap::read_journal(&l).is_some_and(|j| j.state == State::Confirmed) {
+                swap::clean_up(&l);
+            }
+        });
+    }
+}
+
+/// Opens the release page (when `NeedsManual`).
+pub fn open_page(url: &str) -> bool {
+    sys::open_page(url)
+}
+
+/// The helper: started by `install_and_restart` from a copy of the old program.
+/// Returns true when this process was the helper (then quit at once).
+pub fn run_helper_if_asked() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) != Some(HELPER_ARG) || args.len() != 5 {
+        return false;
+    }
+    let (Ok(pid), base, name) = (args[2].parse::<u32>(), PathBuf::from(&args[3]), args[4].clone()) else { return true };
+    if !manifest::safe_name(&name) || name.contains('/') {
+        return true;
+    }
+    helper(pid, &base, &name);
+    true
+}
+
+fn helper(pid: u32, base: &Path, exe_name: &str) {
+    let l = Layout::new(base);
+    let Some(mut j) = swap::read_journal(&l) else { return };
+    if j.state != State::BackedUp {
+        return;
+    }
+    let exe = l.target(exe_name);
+    if !sys::wait_for_exit(pid, CLOSE_WAIT_MS) {
+        // The program did not close: change nothing; the next start cleans up.
+        j.helper_pid = 0;
+        j.reason = "still running".into();
+        let _ = swap::write_journal(&l, &j);
+        return;
+    }
+    if let Err(name) = swap::swap_in(&l, &mut j) {
+        let _ = swap::roll_back(&l, &mut j, None, &format!("locked:{name}"));
+        let _ = sys::spawn_detached(&exe, &[], base);
+        return;
+    }
+    let Ok(mut child) = sys::spawn_detached(&exe, &[], base) else {
+        let _ = swap::roll_back(&l, &mut j, None, "start");
+        return;
+    };
+    let deadline = Instant::now() + START_WAIT;
+    let confirmed = |l: &Layout| swap::read_journal(l).is_some_and(|j| j.state == State::Confirmed);
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        if confirmed(&l) {
+            return;
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) || Instant::now() > deadline {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if confirmed(&l) {
+        return;
+    }
+    // The new version did not start: put the old one back and start it.
+    let Some(mut j) = swap::read_journal(&l) else { return };
+    if swap::roll_back(&l, &mut j, None, "start").is_ok() {
+        let _ = sys::spawn_detached(&exe, &[], base);
+    }
+}

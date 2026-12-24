@@ -1,0 +1,21 @@
+[package]
+name = "azu-update-tool"
+description = "阿梓系列發版用：產生金鑰、寫更新清單、簽名、驗簽（私鑰只讀檔，不印出）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "azu-update-tool"
+path = "src/main.rs"
+
+[dependencies]
+azu-update = { path = "../azu-update", features = ["sign"] }
+serde_json = "1"
+sha2 = "0.10"
+getrandom = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

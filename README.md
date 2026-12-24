@@ -73,6 +73,78 @@ rep.finish();        // 正常結束時刪掉記號檔
 
 本機實測：`mpv\e2e-test.ps1`（用暫時的 LOCALAPPDATA 和 `--no-config`，只連本機伺服器）。
 
+## 一鍵更新（azu-update）
+
+`crates/azu-update` 是一鍵更新用的 Rust 套件，`crates/azu-update-tool` 是發版用的小工具。這份 README 前面講的都是錯誤回報，兩者互不依賴。
+
+**更新清單**：每個 Release 附兩個檔案。`azu-update.json` 寫程式名、版本、架構、種類（免安裝 `portable`／安裝檔 `installer`）、更新內容，還有每個檔案的網址、大小和 SHA-256。`azu-update.json.sig` 是這份清單的 Ed25519 簽名。程式只認內建的公鑰（`crates/azu-update/src/sign.rs`），下面任一種情況都不裝：
+
+- 簽名不對
+- 程式名、架構、種類不對
+- 版本沒有比現在新（不降級）
+- 檔名會跑出程式資料夾
+- 網址不是這個倉庫的 Release
+
+私鑰只放在發版的電腦上，不進 git。
+
+**換新版的流程（免安裝版）**：
+
+1. 「檢查更新」只下載清單，先顯示更新內容。
+2. 使用者按「下載並更新」才下載。檔案放在程式旁邊的 `.azu-update\staged\`，下載前會先檢查磁碟空間，下載完驗大小和雜湊。
+3. 把要換掉的檔案備份到 `.azu-updateackup\`，再把舊程式複製一份當小幫手，程式就結束。
+4. 小幫手等程式完全關掉才換檔，換完開新版。
+5. 新版的主視窗出來後呼叫 `confirm_started`，小幫手才結束，備份才刪掉。
+
+出狀況時會這樣處理：
+
+- **新版 90 秒內沒回報**（開不起來、閃退）：自動換回舊版並重開，舊版開啟時會收到「換回舊版」的通知。
+- **檔案被別的程式開著**：換到一半就停，全部換回。
+- **換到一半斷電**：下次開啟依照日誌（`.azu-update\journal.json`）把檔案換回。
+- **新版沒有小幫手在看，連開 2 次都沒回報**：第 3 次開啟時換回。
+- **程式資料夾不能寫**（唯讀隨身碟、沒權限、程式設成唯讀）：回傳 `NeedsManual`，由程式開下載頁讓使用者自己換。
+
+整個過程不會要求系統管理員權限。同一時間只會跑一個更新。
+
+**安裝版**：下載並驗過安裝檔後執行它，程式結束。
+
+**接進程式**（`Cargo.toml` 釘提交，跟 azu-report 一樣）：
+
+```rust
+fn main() {
+    if azu_update::run_helper_if_asked() { return; }          // 一定要放第一行，比錯誤回報和單一視窗檢查都早
+    let up = azu_update::Config::new("AzuMeowClean", VERSION, "xupejcj6046-cmd/AzuMeowClean", azu_update::Kind::Portable);
+    let notice = azu_update::startup(&up);                     // RolledBack 要告訴使用者一次
+    // ……主視窗出來後……
+    azu_update::confirm_started(&up);
+}
+// 「檢查更新」放背景執行緒：check → 顯示 notes → download → install_and_restart → 結束程式
+```
+
+**發版**（`azu-update-tool`，私鑰只從檔案讀，任何輸出都不會印出私鑰）：
+
+```powershell
+azu-update-tool keygen   --dir 私鑰資料夾 --id azu-2026-12      # 只做一次；已有金鑰就拒絕
+azu-update-tool manifest --app AzuMeowClean --version 12.0.2-azu.2 --repo owner/AzuMeowClean --tag v12.0.2-azu.2 --kind portable --notes 更新內容.txt --root 編好的資料夾 --out 輸出資料夾 AzuMeowClean.exe
+azu-update-tool sign     --key 私鑰資料夾\azu-update-private.key --in 輸出資料夾\azu-update.json
+azu-update-tool verify   --in 輸出資料夾\azu-update.json                  # 用內建公鑰驗一次
+```
+
+**測試**：
+
+- `cargo test -p azu-update`：清單、簽名、版本比較，還有換檔和換回的每一種情況（斷電、檔案被鎖、新版開不起來、跑著的程式要換回）。
+- `scripts\update-e2e.ps1`：在 127.0.0.1 開假伺服器，用測試金鑰跑示範程式（`examples/demo.rs`），實際測 9 種情況：
+  1. 正常更新
+  2. 新版開不起來會自動換回
+  3. 清單被改過
+  4. 沒有簽名
+  5. 降級
+  6. 下載的檔案不符
+  7. 檔案被鎖
+  8. 程式唯讀
+  9. 斷電
+
+  第 1 種也會檢查換上的程式沒有「從網路下載」的標記（Zone.Identifier）。程式用 WinHTTP 下載，Windows 不會加這個標記，所以 SmartScreen 不會因為「剛從網路下載」而攔下。`test-keys` 功能只給這個測試和示範程式用，真的程式不可以開。
+
 ## 測試
 
 ```powershell

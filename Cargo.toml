@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/azu-report", "crates/azu-report-tool"]
+members = ["crates/azu-report", "crates/azu-report-tool", "crates/azu-update", "crates/azu-update-tool"]
 
 [workspace.package]
 version = "0.1.0"
