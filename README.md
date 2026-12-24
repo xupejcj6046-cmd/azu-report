@@ -25,7 +25,7 @@
 
 - `crates/azu-report`：Rust 套件。閃退攔截（只寫檔，不連網）、每次執行一個記號檔（判斷非正常結束）、欄位驗證、硬體型號比對、排隊（連不上網時最多留 5 份、7 天）、上傳（WinHTTP，10 秒逾時）、預覽視窗（Windows 原生視窗）。
 - `crates/azu-report-tool`：`azu-report.exe`，給阿梓喵影（mpv）用。`mpv/azu-report.lua` 只把錯誤事件寫進檔案，再用固定參數呼叫它。
-- `worker`：Cloudflare Worker＋D1。只有 `POST /v1/report`，只收 2 KB 以內、欄位完全符合格式的 JSON；同一天、同一個指紋、同一組硬體只存一列加次數；每個指紋最多留 20 份樣本；每天最多 2,000 份；資料表沒有 IP 欄位；每天清掉 90 天以前的資料。
+- `worker`：Cloudflare Worker＋D1。只有 `POST /v1/report`，只收 2 KB 以內、欄位完全符合格式的 JSON；同一天、同一個指紋、同一組硬體只存一列加次數；每個指紋最多留 20 份樣本；每天最多 2,000 份，按小時放出（UTC 第 h 點結束前最多 (h+1)/24），只看一列計數；同一個連線位置每分鐘 10 份，IPv6 以 /64 算；模組或函式名稱有 5 位數以上連續數字就拒收；資料表沒有 IP 欄位；每天清掉 90 天以前的資料。
 - `worker/scripts/summary.mjs`：整理成「哪個程式、哪一版、哪個錯、出現幾次、在哪些顯示卡上」。
 - `scripts`：編譯時換掉建置電腦路徑的參數（`remap-flags.ps1`）和 exe 檢查（`check-build-paths.ps1`）。設了 `RUSTFLAGS` 之後 cargo 不再讀 `.cargo\config.toml` 的 rustflags，所以 `remap-flags.ps1` 會把專案裡套用到 Windows 的那幾個參數一起帶上（例如阿梓喵清的 `/STACK`，少了會閃退），讀不懂就直接停下來。C 程式庫（例如喵圖的 openjpeg）的 assert 會把原始碼路徑寫進 exe，Rust 的參數管不到，加 `-C` 改印給 MSVC 用的 `CFLAGS`（`/d1trimfile`）。
 
@@ -92,3 +92,5 @@ Rust 程式的本機實測：`scripts\app-e2e.ps1`（暫時的 LOCALAPPDATA，�
 - 非正常結束只知道「發生過」和最後一個錯誤位置，拿不到當下的呼叫堆疊。
 - 阿梓喵影：mpv 在 Lua 載入前就出的錯抓不到；開機前留下的記號分不出是關機還是斷電，不算。
 - 伺服器網址部署後才會填進 `ENDPOINT`，在那之前報告只會排在本機。
+- 伺服器不驗證報告是不是真的從阿梓系列程式送出（桌面程式放不了不外洩的密鑰）。有人刻意灌假報告，可以吃掉當下已放出的額度、讓統計失真；按小時放出額度和頻率限制只能減輕，不能完全擋住。
+- 硬體欄位（Windows 版本、CPU、顯示卡、記憶體級距）合起來，在使用者很少時可能看得出是同一台電腦的多份報告；資料表只有能讀 D1 的人看得到。

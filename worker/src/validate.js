@@ -19,10 +19,15 @@ function rootAllowed(app, root) {
 
 const isStr = (v) => typeof v === "string";
 
+// 伺服器另外擋：模組或函式名稱裡連續 5 個以上數字（電話、帳號、編號）。
+// 真的程式碼路徑和函式名稱不會這樣；Rust 端不會送出這種值，所以只在這裡擋。
+const LONG_DIGITS = /[0-9]{5,}/;
+
 export function validLocation(app, loc) {
   if (!isStr(loc)) return false;
   if (loc === "") return true;
   if (loc.length > 160) return false;
+  if (LONG_DIGITS.test(loc.replace(/:[0-9]+$/, ""))) return false;
   const a = S.apps[app];
   if (a && a.mpv_modules && a.mpv_modules.length > 0) {
     return P.mpv_location.test(loc) && a.mpv_modules.includes(loc.slice(4)) && loc.startsWith("mpv/");
@@ -35,6 +40,7 @@ export function validFrame(app, f) {
   if (!isStr(f)) return false;
   if (f === "?") return true;
   if (f.length > 200) return false;
+  if (LONG_DIGITS.test(f)) return false;
   const m = P.frame.exec(f);
   return !!m && rootAllowed(app, m[1]);
 }

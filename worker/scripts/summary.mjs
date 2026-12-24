@@ -26,7 +26,7 @@ try {
   out = execFileSync(
     process.execPath,
     [join(here, "..", "node_modules", "wrangler", "bin", "wrangler.js"), "d1", "execute", "azu-report", where, "--json", "--file", file],
-    { encoding: "utf8", cwd: join(here, ".."), stdio: ["ignore", "pipe", "pipe"] },
+    { encoding: "utf8", cwd: join(here, ".."), stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 },
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
