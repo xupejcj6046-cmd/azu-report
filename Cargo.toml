@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/azu-report", "crates/azu-report-tool"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+repository = "https://github.com/xupejcj6046-cmd/azu-report"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "unwind"

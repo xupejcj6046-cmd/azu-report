@@ -1,0 +1,19 @@
+[package]
+name = "azu-report-tool"
+description = "阿梓喵影用的錯誤回報小工具：讀 azu.lua 寫的事件檔，顯示預覽、排隊、上傳"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "azu-report"
+path = "src/main.rs"
+
+[dependencies]
+azu-report = { path = "../azu-report" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
