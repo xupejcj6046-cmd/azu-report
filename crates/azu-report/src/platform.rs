@@ -95,8 +95,9 @@ mod win {
                 let e = GetLastError();
                 return e != ERROR_INVALID_PARAMETER && e != ERROR_ACCESS_DENIED;
             }
+            // A query that fails is not taken as "ended" either.
             let mut code = 0u32;
-            let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+            let running = GetExitCodeProcess(h, &mut code) == 0 || code == STILL_ACTIVE as u32;
             let same = created_of(h).map_or(true, |c| c == created);
             CloseHandle(h);
             running && same

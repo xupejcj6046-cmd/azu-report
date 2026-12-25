@@ -247,8 +247,15 @@ pub fn write_pending(dir: &Path, name_hint: &str, p: &Pending) -> std::io::Resul
 /// file name) are left for the next start: the question is always about an
 /// earlier run, never about something that just happened.
 pub fn take_pending(p: &Paths, current_pid: u32) -> Vec<Pending> {
+    take_pending_files(p, current_pid).0
+}
+
+/// `take_pending`, also giving the `.processing` files this call made, so
+/// they can be put back (`untake`) without touching another copy's.
+pub fn take_pending_files(p: &Paths, current_pid: u32) -> (Vec<Pending>, Vec<PathBuf>) {
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(p.pending()) else { return out };
+    let mut taken = Vec::new();
+    let Ok(rd) = fs::read_dir(p.pending()) else { return (out, taken) };
     let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     files.sort();
     for f in files {
@@ -264,6 +271,7 @@ pub fn take_pending(p: &Paths, current_pid: u32) -> Vec<Pending> {
                 if fs::rename(&f, &proc).is_err() {
                     continue;
                 }
+                taken.push(proc.clone());
                 if let Ok(text) = fs::read_to_string(&proc) {
                     if let Some(rec) = Pending::decode(&text) {
                         out.push(rec);
@@ -274,11 +282,18 @@ pub fn take_pending(p: &Paths, current_pid: u32) -> Vec<Pending> {
             _ => {}
         }
     }
-    out
+    (out, taken)
 }
 
 fn pending_pid(f: &Path) -> Option<u32> {
     f.file_name()?.to_str()?.split('-').nth(1)?.parse().ok()
+}
+
+/// Puts files from `take_pending_files` back as pending records.
+pub fn untake(files: &[PathBuf]) {
+    for f in files {
+        let _ = fs::rename(f, f.with_extension("pending"));
+    }
 }
 
 /// Called after the reports have been built without crashing.

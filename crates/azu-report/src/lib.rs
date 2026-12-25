@@ -409,7 +409,9 @@ impl Reporter {
         let Some(_lock) = store::try_lock(p, &token, lock_alive) else { return sum };
         store::prune_crash_files(&p.log_dir);
         let mut pending = marker::scan(&p.run(), &self.marker, &self.cfg.version, alive);
-        pending.extend(store::take_pending(p, self.marker_pid()));
+        let from_markers = pending.len();
+        let (records, taken) = store::take_pending_files(p, self.marker_pid());
+        pending.extend(records);
         let mode = self.mode();
 
         // Reports built by an earlier pass whose question was never answered
@@ -430,14 +432,15 @@ impl Reporter {
         }
         // Built without crashing: keep the reports until the user has decided,
         // then drop the raw records. If they cannot be kept, do not ask now
-        // (an unanswered question would be lost): write the records back as
-        // pending ones, markers included, since scanning already removed them.
+        // (an unanswered question would be lost): put this pass's records
+        // back, and write the ones from markers (scanning removed those) as
+        // pending records.
         if !store::save_asking(p, &reports) {
-            for (i, rec) in pending.iter().enumerate() {
+            store::untake(&taken);
+            for (i, rec) in pending[..from_markers].iter().enumerate() {
                 let name = format!("{}-0-{i}-{}-{}", store::unix_now(), code_tag(&rec.code), code_tag(&rec.kind));
                 let _ = store::write_pending(&p.pending(), &name, rec);
             }
-            store::finish_processing(p);
             return sum;
         }
         store::finish_processing(p);
