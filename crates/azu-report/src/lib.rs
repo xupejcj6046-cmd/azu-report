@@ -30,7 +30,7 @@ pub use report::{Hardware, Report};
 pub use store::Mode;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -194,9 +194,14 @@ pub struct TargetWatch {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// `WatchState::state`: nothing asked yet / question open / answered / program ended.
+const IDLE: u8 = 0;
+const ASKING: u8 = 1;
+const ANSWERED: u8 = 2;
+const GONE: u8 = 3;
+
 struct WatchState {
-    gone: AtomicBool,
-    asking: AtomicBool,
+    state: AtomicU8,
     leave: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -204,18 +209,16 @@ impl TargetWatch {
     /// `wait` blocks until the program has ended (true) or returns false when
     /// it cannot be watched; then the question works as before.
     pub fn start(wait: impl FnOnce() -> bool + Send + 'static, leave: impl Fn() + Send + Sync + 'static) -> Self {
-        let state = Arc::new(WatchState { gone: AtomicBool::new(false), asking: AtomicBool::new(false), leave: Box::new(leave) });
+        let state = Arc::new(WatchState { state: AtomicU8::new(IDLE), leave: Box::new(leave) });
         let s = Arc::clone(&state);
-        // SeqCst on both flags: either this thread sees `asking`, or `ask`
-        // sees `gone`, so an open question never outlives the program.
+        // One state for both threads: an answer (ASKING -> ANSWERED) and the
+        // program ending (ASKING -> GONE) cannot both win, so an answer the
+        // main thread accepted is never cut off by `leave`.
         let thread = std::thread::Builder::new()
             .name("azu-report-watch".into())
             .spawn(move || {
-                if wait() {
-                    s.gone.store(true, Ordering::SeqCst);
-                    if s.asking.load(Ordering::SeqCst) {
-                        (s.leave)();
-                    }
+                if wait() && s.state.swap(GONE, Ordering::SeqCst) == ASKING {
+                    (s.leave)();
                 }
             })
             .ok();
@@ -232,14 +235,30 @@ impl TargetWatch {
     /// ran (it does not return in the helper).
     pub fn ask<T>(&self, ask: impl FnOnce() -> T) -> Option<T> {
         let s = &self.state;
-        s.asking.store(true, Ordering::SeqCst);
-        if s.gone.load(Ordering::SeqCst) {
+        let mut now = s.state.load(Ordering::SeqCst);
+        loop {
+            if now == GONE {
+                (s.leave)();
+                return None;
+            }
+            match s.state.compare_exchange(now, ASKING, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(seen) => now = seen,
+            }
+        }
+        let out = ask();
+        if s.state.compare_exchange(ASKING, ANSWERED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            // The program ended first and the watch is leaving: drop the answer,
+            // the saved question comes back on the next start.
             (s.leave)();
             return None;
         }
-        let out = ask();
-        s.asking.store(false, Ordering::SeqCst);
         Some(out)
+    }
+
+    #[cfg(test)]
+    fn is_gone(&self) -> bool {
+        self.state.state.load(Ordering::SeqCst) == GONE
     }
 
     #[cfg(test)]
@@ -350,6 +369,21 @@ impl Reporter {
         send: impl Fn(&Report) -> upload::Outcome,
         alive: &dyn Fn(u32, u64) -> bool,
     ) -> Summary {
+        self.process_with(hardware, ask, send, alive, alive)
+    }
+
+    /// `process` with a separate check for the pass lock's owner. The mpv
+    /// helper counts markers from before the last boot as alive (it cannot
+    /// tell a shutdown from a power cut), but a lock left by a helper that
+    /// ended before a reboot must still be taken over.
+    pub fn process_with(
+        &self,
+        hardware: impl FnOnce() -> Hardware,
+        ask: impl FnOnce(&[Report]) -> Option<Decision>,
+        send: impl Fn(&Report) -> upload::Outcome,
+        alive: &dyn Fn(u32, u64) -> bool,
+        lock_alive: &dyn Fn(u32, u64) -> bool,
+    ) -> Summary {
         let mut sum = Summary::default();
         if !self.enabled {
             return sum;
@@ -358,7 +392,7 @@ impl Reporter {
         // One copy at a time: another copy started at the same moment leaves
         // everything to the one holding the lock.
         let token = format!("{} {}", std::process::id(), platform::current_created());
-        let Some(_lock) = store::try_lock(p, &token, alive) else { return sum };
+        let Some(_lock) = store::try_lock(p, &token, lock_alive) else { return sum };
         store::prune_crash_files(&p.log_dir);
         let mut pending = marker::scan(&p.run(), &self.marker, &self.cfg.version, alive);
         pending.extend(store::take_pending(p, self.marker_pid()));
@@ -381,8 +415,12 @@ impl Reporter {
             }
         }
         // Built without crashing: keep the reports until the user has decided,
-        // then drop the raw records.
-        store::save_asking(p, &reports);
+        // then drop the raw records. If they cannot be kept, put the records
+        // back and do not ask now: an unanswered question would be lost.
+        if !store::save_asking(p, &reports) {
+            store::restore_processing(p);
+            return sum;
+        }
         store::finish_processing(p);
         sum.built = reports.len();
         if let Some(last) = reports.last() {
@@ -874,11 +912,12 @@ mod tests {
             while left.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            left.load(Ordering::SeqCst)
+            // An answer given now is too late: the watch already chose to leave.
+            "send"
         });
-        assert_eq!(seen, Some(1));
+        assert_eq!(seen, None);
         w.join();
-        assert_eq!(left.load(Ordering::SeqCst), 1);
+        assert!(left.load(Ordering::SeqCst) >= 1);
     }
 
     #[test]
@@ -886,7 +925,7 @@ mod tests {
         let (w, end, left) = watch();
         end.send(true).unwrap();
         let t = std::time::Instant::now();
-        while !w.state.gone.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) {
+        while !w.is_gone() && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(left.load(Ordering::SeqCst), 0, "nothing open yet");
@@ -908,5 +947,49 @@ mod tests {
         assert_eq!(w.ask(|| 8), Some(8));
         w.join();
         assert_eq!(left.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_lock_left_before_a_reboot_is_taken_over_by_the_helper() {
+        let t = tempfile::tempdir().unwrap();
+        let r = reporter(t.path());
+        panic_record(&r, "krokiet/src/a.rs:1");
+        std::fs::write(r.paths.lock(), "999999 7").unwrap();
+        // The helper counts everything from before the boot as alive for
+        // markers; the lock owner is checked against the real processes.
+        let s = r.process_with(
+            hw,
+            |_| Some(Decision { send: true, always: false }),
+            |_| upload::Outcome::Done,
+            &|_, _| true,
+            &|_, _| false,
+        );
+        assert_eq!(s.sent, 1);
+        assert!(!r.paths.lock().exists());
+    }
+
+    #[test]
+    fn records_stay_when_the_question_cannot_be_saved() {
+        let t = tempfile::tempdir().unwrap();
+        let r = reporter(t.path());
+        panic_record(&r, "krokiet/src/a.rs:1");
+        // asking.json cannot be written (a folder is in the way).
+        std::fs::create_dir_all(r.paths.asking()).unwrap();
+        let s = r.process(hw, |_| panic!("no question that could be lost"), |_| panic!("no send"), &|_, _| false);
+        assert_eq!(s.built, 0);
+        assert!(!r.paths.lock().exists());
+        std::fs::remove_dir(r.paths.asking()).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let s = r.process(
+            hw,
+            |_| {
+                asked.set(asked.get() + 1);
+                Some(Decision { send: true, always: false })
+            },
+            |_| upload::Outcome::Done,
+            &|_, _| false,
+        );
+        assert_eq!(asked.get(), 1, "the records came back for the next start");
+        assert_eq!(s.sent, 1);
     }
 }

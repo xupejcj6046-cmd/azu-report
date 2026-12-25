@@ -301,11 +301,28 @@ pub fn take_asking(p: &Paths) -> Vec<Report> {
     v.into_iter().filter(|r| r.validate().is_ok()).collect()
 }
 
-pub fn save_asking(p: &Paths, reports: &[Report]) {
+/// False when the reports could not be written (the caller keeps the raw records).
+pub fn save_asking(p: &Paths, reports: &[Report]) -> bool {
     if reports.is_empty() {
         clear_asking(p);
-    } else if let Ok(s) = serde_json::to_string(reports) {
-        let _ = write_atomic(&p.asking(), s.as_bytes());
+        return true;
+    }
+    match serde_json::to_string(reports) {
+        Ok(s) => write_atomic(&p.asking(), s.as_bytes()).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Puts records taken by `take_pending` back (`.processing` -> `.pending`),
+/// for when the reports built from them could not be saved.
+pub fn restore_processing(p: &Paths) {
+    if let Ok(rd) = fs::read_dir(p.pending()) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) == Some("processing") {
+                let _ = fs::rename(&path, path.with_extension("pending"));
+            }
+        }
     }
 }
 

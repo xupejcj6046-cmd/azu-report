@@ -65,24 +65,24 @@ mod win {
         }
     }
 
-    /// Blocks until the process `pid` that started at `created` has ended.
-    /// True once it has (or was already gone), false if it cannot be watched.
+    /// Blocks until the process `pid` that started at `created` has ended
+    /// (true). When it cannot be waited on but still runs, it is checked
+    /// every 2 seconds instead, so "cannot watch" never counts as "ended".
     pub fn wait_for_exit(pid: u32, created: u64) -> bool {
-        unsafe {
+        let waited = unsafe {
             let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
-                // Same reasoning as is_alive: not openable means ours is gone.
-                return true;
-            }
-            if created_of(h) != Some(created) {
-                // The number now belongs to another process.
+                false
+            } else {
+                let ok = created_of(h) == Some(created) && WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0;
                 CloseHandle(h);
-                return true;
+                ok
             }
-            let r = WaitForSingleObject(h, INFINITE);
-            CloseHandle(h);
-            r == WAIT_OBJECT_0
+        };
+        while !waited && is_alive(pid, created) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
         }
+        true
     }
 
     /// Image file name of a running process (for the mpv tool), lower case.

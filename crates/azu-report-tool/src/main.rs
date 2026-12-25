@@ -68,11 +68,14 @@ fn start(pid: u32, version: &str) -> i32 {
     // 開機前留下的記號：mpv 沒機會收到關機通知，分不出關機還是斷電，不算。
     let boot = boot_filetime();
     let alive = move |p: u32, c: u64| c < boot || azu_report::platform::is_alive(p, c);
-    let s = rep.process(
+    // 鎖檔的主人照實際的程序判斷：開機前算「還在跑」只適用記號檔，
+    // 不然重開機前中途結束留下的鎖永遠拿不回來。
+    let s = rep.process_with(
         azu_report::platform::hardware,
         |reps| watch.ask(|| azu_report::dialog::show(NAME, reps)).flatten(),
         |r| azu_report::upload::send(rep.endpoint(), r),
         &alive,
+        &azu_report::platform::is_alive,
     );
     let _ = s;
     // 開機前的記號在上面被當成「還在跑」而略過，這裡清掉。

@@ -265,6 +265,7 @@ if (-not $ended) {
     "  還開著的視窗：主視窗「$(if ($h) { WindowTitle $h })」存在=$([AzuE2E]::IsWindow($h))，預覽視窗存在=$([AzuE2E]::IsWindow($dlg))，記號檔 $(Count (Join-Path $otherState 'run') 'run-*.marker') 個，執行緒 $((Get-Process -Id $p.Id).Threads.Count) 條，看得到的視窗：$([AzuE2E]::Visible([uint32]$p.Id))"
     Stop-Process -Id $p.Id -Force; $p.WaitForExit(5000) | Out-Null
 }
+Check ((Count (Join-Path $otherState 'run') 'run-*.marker') -eq 0) '是正常結束（記號檔刪掉，不是閃退）'
 Check (Test-Path -LiteralPath (Join-Path $otherState 'pending\asking.json')) '沒回答的報告留著'
 $p = Run
 $dlg = [IntPtr]::Zero
