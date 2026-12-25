@@ -30,7 +30,8 @@ pub use report::{Hardware, Report};
 pub use store::Mode;
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// The Worker on the 工具箱 account's workers.dev address (deployed 12/24).
@@ -179,6 +180,74 @@ pub fn helper(cfg: Config, target_pid: u32, target_created: u64) -> Reporter {
     let marker = marker::Marker::for_run(&paths.run(), target_pid, target_created);
     let endpoint = endpoint_for(std::env::var(ENDPOINT_ENV).ok());
     Reporter { cfg, paths, marker, endpoint, enabled }
+}
+
+/// For the helper: the question is only open while the watched program runs.
+/// When the program ends first, `leave` runs (the helper exits) without an
+/// answer, so the reports saved for the question are asked again on the next
+/// start, as when a program closes with its preview window open. Without this
+/// an unanswered window kept the helper running after mpv had closed, and the
+/// uninstaller could not delete it.
+pub struct TargetWatch {
+    state: Arc<WatchState>,
+    #[cfg(test)]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct WatchState {
+    gone: AtomicBool,
+    asking: AtomicBool,
+    leave: Box<dyn Fn() + Send + Sync>,
+}
+
+impl TargetWatch {
+    /// `wait` blocks until the program has ended (true) or returns false when
+    /// it cannot be watched; then the question works as before.
+    pub fn start(wait: impl FnOnce() -> bool + Send + 'static, leave: impl Fn() + Send + Sync + 'static) -> Self {
+        let state = Arc::new(WatchState { gone: AtomicBool::new(false), asking: AtomicBool::new(false), leave: Box::new(leave) });
+        let s = Arc::clone(&state);
+        // SeqCst on both flags: either this thread sees `asking`, or `ask`
+        // sees `gone`, so an open question never outlives the program.
+        let thread = std::thread::Builder::new()
+            .name("azu-report-watch".into())
+            .spawn(move || {
+                if wait() {
+                    s.gone.store(true, Ordering::SeqCst);
+                    if s.asking.load(Ordering::SeqCst) {
+                        (s.leave)();
+                    }
+                }
+            })
+            .ok();
+        #[cfg(not(test))]
+        drop(thread);
+        Self {
+            state,
+            #[cfg(test)]
+            thread,
+        }
+    }
+
+    /// Runs `ask` unless the program has already ended. None means `leave`
+    /// ran (it does not return in the helper).
+    pub fn ask<T>(&self, ask: impl FnOnce() -> T) -> Option<T> {
+        let s = &self.state;
+        s.asking.store(true, Ordering::SeqCst);
+        if s.gone.load(Ordering::SeqCst) {
+            (s.leave)();
+            return None;
+        }
+        let out = ask();
+        s.asking.store(false, Ordering::SeqCst);
+        Some(out)
+    }
+
+    #[cfg(test)]
+    fn join(mut self) {
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+    }
 }
 
 /// What the startup pass did (for tests and logs).
@@ -782,5 +851,62 @@ mod tests {
         let s = r.process(hw, |_| None, |_| panic!("not this run"), &|_, _| false);
         assert_eq!(s.built, 0);
         assert_eq!(store::take_pending(&r.paths, 0).len(), 1, "still there for the next start");
+    }
+
+    /// A watch whose program "ends" when `end` is sent; `left` counts `leave`.
+    fn watch() -> (TargetWatch, std::sync::mpsc::Sender<bool>, Arc<AtomicUsize>) {
+        let (end, ended) = std::sync::mpsc::channel::<bool>();
+        let left = Arc::new(AtomicUsize::new(0));
+        let l = Arc::clone(&left);
+        let w = TargetWatch::start(move || ended.recv().unwrap_or(false), move || {
+            l.fetch_add(1, Ordering::SeqCst);
+        });
+        (w, end, left)
+    }
+
+    #[test]
+    fn helper_leaves_when_the_program_ends_with_the_question_open() {
+        let (w, end, left) = watch();
+        let seen = w.ask(|| {
+            end.send(true).unwrap();
+            // The window stays open until the watch reacts.
+            let t = std::time::Instant::now();
+            while left.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            left.load(Ordering::SeqCst)
+        });
+        assert_eq!(seen, Some(1));
+        w.join();
+        assert_eq!(left.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn helper_does_not_ask_after_the_program_ended() {
+        let (w, end, left) = watch();
+        end.send(true).unwrap();
+        let t = std::time::Instant::now();
+        while !w.state.gone.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(left.load(Ordering::SeqCst), 0, "nothing open yet");
+        assert_eq!(w.ask(|| panic!("no window after the program ended")), None::<()>);
+        assert_eq!(left.load(Ordering::SeqCst), 1);
+        w.join();
+    }
+
+    #[test]
+    fn helper_stays_after_an_answer_or_without_a_watch() {
+        let (w, end, left) = watch();
+        assert_eq!(w.ask(|| 7), Some(7));
+        end.send(true).unwrap();
+        w.join();
+        assert_eq!(left.load(Ordering::SeqCst), 0, "answered: uploads may still run");
+        // The program cannot be watched: the question works as before.
+        let (w, end, left) = watch();
+        end.send(false).unwrap();
+        assert_eq!(w.ask(|| 8), Some(8));
+        w.join();
+        assert_eq!(left.load(Ordering::SeqCst), 0);
     }
 }

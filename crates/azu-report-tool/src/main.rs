@@ -56,6 +56,12 @@ fn mpv_process(pid: u32) -> Option<u64> {
 fn start(pid: u32, version: &str) -> i32 {
     let Some(created) = mpv_process(pid) else { return 2 };
     let rep = azu_report::helper(cfg(version), pid, created);
+    // mpv 關掉時問題還沒回答：直接結束，報告留到下次開啟再問（不然這支會一直開著，
+    // 解除安裝也刪不掉它）。
+    let watch = azu_report::TargetWatch::start(
+        move || azu_report::platform::wait_for_exit(pid, created),
+        || std::process::exit(0),
+    );
     // 記號檔（mpv 的程序編號＋啟動時間）。
     let _ = std::fs::create_dir_all(rep.paths.run());
     let _ = std::fs::write(&rep.marker.path, format!("version={version}\n"));
@@ -64,7 +70,7 @@ fn start(pid: u32, version: &str) -> i32 {
     let alive = move |p: u32, c: u64| c < boot || azu_report::platform::is_alive(p, c);
     let s = rep.process(
         azu_report::platform::hardware,
-        |reps| azu_report::dialog::show(NAME, reps),
+        |reps| watch.ask(|| azu_report::dialog::show(NAME, reps)).flatten(),
         |r| azu_report::upload::send(rep.endpoint(), r),
         &alive,
     );

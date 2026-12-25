@@ -28,6 +28,7 @@ public static class AzuE2E {
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
@@ -45,6 +46,22 @@ public static class AzuE2E {
     foreach (var h in list) SendMessageTimeout(h, 0x11, IntPtr.Zero, logoff, 2, 5000, out r);
     foreach (var h in list) SendMessageTimeout(h, 0x16, new IntPtr(1), logoff, 2, 5000, out r);
     return list.Count;
+  }
+  public static IntPtr FindExcept(uint pid, string exclude) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
+      if (p != pid || !IsWindowVisible(h)) return true;
+      var sb = new StringBuilder(512); GetWindowText(h, sb, 512); var t = sb.ToString();
+      if (t.Length > 0 && !t.Contains(exclude)) { found = h; return false; }
+      return true; }, IntPtr.Zero);
+    return found;
+  }
+  public static string Visible(uint pid) {
+    var o = new System.Collections.Generic.List<string>();
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
+      if (p == pid && IsWindowVisible(h)) { var sb = new StringBuilder(256); GetWindowText(h, sb, 256); o.Add("「" + sb + "」"); }
+      return true; }, IntPtr.Zero);
+    return string.Join(" ", o);
   }
   public static IntPtr Find(uint pid, string title, bool exact) {
     IntPtr found = IntPtr.Zero;
@@ -217,6 +234,45 @@ Start-Sleep -Seconds 2
 $t3 = ServerTotal
 Check ($t3 -eq $t2) "按「不要」伺服器沒收到（$t2 → $t3）"
 Check ((Count (Join-Path $other "$App\azu-report\queue")) -eq 0) '按「不要」也沒有排隊'
+CloseNormally $p | Out-Null
+
+"== 6. 預覽視窗開著時關掉程式：程式要結束，沒回答的報告下次開啟再問"
+# 第 5 段已經對同一份報告按過「不要」（當天不再問），換一個全新的帳號資料夾
+$third = Join-Path $Root 'third-account'
+New-Item -ItemType Directory -Force $third | Out-Null
+$env:LOCALAPPDATA = $third
+$otherState = Join-Path $third "$App\azu-report"
+$p = Run @{ AZU_REPORT_SELFTEST = 'panic-main' }
+$p.WaitForExit(30000) | Out-Null
+$p = Run
+$dlg = [IntPtr]::Zero
+for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500; $dlg = [AzuE2E]::Find([uint32]$p.Id, "$Name － 錯誤回報", $true) }
+Check ($dlg -ne [IntPtr]::Zero) '跳出預覽視窗'
+if ($TrayApp) {
+    [AzuE2E]::EndSession([uint32]$p.Id) | Out-Null
+    $ended = $p.WaitForExit(10000)
+} else {
+    # 剛開好時可能先有別的暫時視窗：每秒找一次目前的主視窗送 WM_CLOSE，像使用者再按一次關閉
+    $ended = $false
+    for ($i = 0; $i -lt 20 -and -not $ended; $i++) {
+        $h = [AzuE2E]::FindExcept([uint32]$p.Id, '錯誤回報')
+        if ($h -ne [IntPtr]::Zero) { [AzuE2E]::PostMessage($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }  # WM_CLOSE
+        $ended = $p.WaitForExit(1000)
+    }
+}
+Check $ended '預覽視窗還開著，程式照樣結束'
+if (-not $ended) {
+    "  還開著的視窗：主視窗「$(if ($h) { WindowTitle $h })」存在=$([AzuE2E]::IsWindow($h))，預覽視窗存在=$([AzuE2E]::IsWindow($dlg))，記號檔 $(Count (Join-Path $otherState 'run') 'run-*.marker') 個，執行緒 $((Get-Process -Id $p.Id).Threads.Count) 條，看得到的視窗：$([AzuE2E]::Visible([uint32]$p.Id))"
+    Stop-Process -Id $p.Id -Force; $p.WaitForExit(5000) | Out-Null
+}
+Check (Test-Path -LiteralPath (Join-Path $otherState 'pending\asking.json')) '沒回答的報告留著'
+$p = Run
+$dlg = [IntPtr]::Zero
+for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500; $dlg = [AzuE2E]::Find([uint32]$p.Id, "$Name － 錯誤回報", $true) }
+Check ($dlg -ne [IntPtr]::Zero) '下次開啟再問一次'
+if ($dlg -ne [IntPtr]::Zero) { [AzuE2E]::SendMessage([AzuE2E]::GetDlgItem($dlg, 2), 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }  # 不要
+Start-Sleep -Seconds 2
+Check (-not (Test-Path -LiteralPath (Join-Path $otherState 'pending\asking.json'))) '回答後清掉'
 CloseNormally $p | Out-Null
 
 "結果：$Name 沒過 $fail 項（資料夾 $Root）"
