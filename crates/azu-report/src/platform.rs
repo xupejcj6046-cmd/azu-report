@@ -79,10 +79,28 @@ mod win {
                 ok
             }
         };
-        while !waited && is_alive(pid, created) {
+        while !waited && still_running(pid, created) {
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
         true
+    }
+
+    /// For the 2 second check: like is_alive, but an open that fails for
+    /// another reason (no resources) is not taken as "ended". Gone: no such
+    /// process, or the number now belongs to a process we may not open.
+    fn still_running(pid: u32, created: u64) -> bool {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                let e = GetLastError();
+                return e != ERROR_INVALID_PARAMETER && e != ERROR_ACCESS_DENIED;
+            }
+            let mut code = 0u32;
+            let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+            let same = created_of(h).map_or(true, |c| c == created);
+            CloseHandle(h);
+            running && same
+        }
     }
 
     /// Image file name of a running process (for the mpv tool), lower case.

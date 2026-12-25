@@ -313,19 +313,6 @@ pub fn save_asking(p: &Paths, reports: &[Report]) -> bool {
     }
 }
 
-/// Puts records taken by `take_pending` back (`.processing` -> `.pending`),
-/// for when the reports built from them could not be saved.
-pub fn restore_processing(p: &Paths) {
-    if let Ok(rd) = fs::read_dir(p.pending()) {
-        for e in rd.flatten() {
-            let path = e.path();
-            if path.extension().and_then(|x| x.to_str()) == Some("processing") {
-                let _ = fs::rename(&path, path.with_extension("pending"));
-            }
-        }
-    }
-}
-
 pub fn clear_asking(p: &Paths) {
     let _ = fs::remove_file(p.asking());
 }

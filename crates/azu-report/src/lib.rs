@@ -203,13 +203,19 @@ const GONE: u8 = 3;
 struct WatchState {
     state: AtomicU8,
     leave: Box<dyn Fn() + Send + Sync>,
+    /// Set once the watch's `leave` returned (only in tests: the helper's exits).
+    left: (std::sync::Mutex<bool>, std::sync::Condvar),
 }
 
 impl TargetWatch {
     /// `wait` blocks until the program has ended (true) or returns false when
     /// it cannot be watched; then the question works as before.
     pub fn start(wait: impl FnOnce() -> bool + Send + 'static, leave: impl Fn() + Send + Sync + 'static) -> Self {
-        let state = Arc::new(WatchState { state: AtomicU8::new(IDLE), leave: Box::new(leave) });
+        let state = Arc::new(WatchState {
+            state: AtomicU8::new(IDLE),
+            leave: Box::new(leave),
+            left: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        });
         let s = Arc::clone(&state);
         // One state for both threads: an answer (ASKING -> ANSWERED) and the
         // program ending (ASKING -> GONE) cannot both win, so an answer the
@@ -219,6 +225,9 @@ impl TargetWatch {
             .spawn(move || {
                 if wait() && s.state.swap(GONE, Ordering::SeqCst) == ASKING {
                     (s.leave)();
+                    let (lock, cv) = &s.left;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
                 }
             })
             .ok();
@@ -248,9 +257,14 @@ impl TargetWatch {
         }
         let out = ask();
         if s.state.compare_exchange(ASKING, ANSWERED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            // The program ended first and the watch is leaving: drop the answer,
-            // the saved question comes back on the next start.
-            (s.leave)();
+            // The program ended first and the watch is leaving: drop the answer
+            // (the saved question comes back on the next start) and change
+            // nothing until `leave` has run; in the helper it never returns.
+            let (lock, cv) = &s.left;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
             return None;
         }
         Some(out)
@@ -415,10 +429,15 @@ impl Reporter {
             }
         }
         // Built without crashing: keep the reports until the user has decided,
-        // then drop the raw records. If they cannot be kept, put the records
-        // back and do not ask now: an unanswered question would be lost.
+        // then drop the raw records. If they cannot be kept, do not ask now
+        // (an unanswered question would be lost): write the records back as
+        // pending ones, markers included, since scanning already removed them.
         if !store::save_asking(p, &reports) {
-            store::restore_processing(p);
+            for (i, rec) in pending.iter().enumerate() {
+                let name = format!("{}-0-{i}-{}-{}", store::unix_now(), code_tag(&rec.code), code_tag(&rec.kind));
+                let _ = store::write_pending(&p.pending(), &name, rec);
+            }
+            store::finish_processing(p);
             return sum;
         }
         store::finish_processing(p);
@@ -909,7 +928,7 @@ mod tests {
             end.send(true).unwrap();
             // The window stays open until the watch reacts.
             let t = std::time::Instant::now();
-            while left.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(5) {
+            while left.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(30) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             // An answer given now is too late: the watch already chose to leave.
@@ -917,7 +936,7 @@ mod tests {
         });
         assert_eq!(seen, None);
         w.join();
-        assert!(left.load(Ordering::SeqCst) >= 1);
+        assert_eq!(left.load(Ordering::SeqCst), 1, "left once");
     }
 
     #[test]
@@ -925,7 +944,7 @@ mod tests {
         let (w, end, left) = watch();
         end.send(true).unwrap();
         let t = std::time::Instant::now();
-        while !w.is_gone() && t.elapsed() < Duration::from_secs(5) {
+        while !w.is_gone() && t.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(left.load(Ordering::SeqCst), 0, "nothing open yet");
@@ -973,6 +992,8 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let r = reporter(t.path());
         panic_record(&r, "krokiet/src/a.rs:1");
+        // A marker left by a run that ended abnormally: scanning removes it.
+        std::fs::write(r.paths.run().join("run-123-456.marker"), "version=12.0.2-azu.1\n").unwrap();
         // asking.json cannot be written (a folder is in the way).
         std::fs::create_dir_all(r.paths.asking()).unwrap();
         let s = r.process(hw, |_| panic!("no question that could be lost"), |_| panic!("no send"), &|_, _| false);
@@ -990,6 +1011,6 @@ mod tests {
             &|_, _| false,
         );
         assert_eq!(asked.get(), 1, "the records came back for the next start");
-        assert_eq!(s.sent, 1);
+        assert_eq!(s.sent, 2, "the panic and the abnormal exit");
     }
 }
